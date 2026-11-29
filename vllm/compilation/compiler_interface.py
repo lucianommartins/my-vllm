@@ -198,6 +198,8 @@ def get_inductor_factors(use_aot_compile: bool = True) -> list[Any]:
     factors.append(inductor_config.save_config_portable())
     with functorch_config.patch(_get_vllm_functorch_config(use_aot_compile)):
         factors.append(functorch_config.save_config_portable())
+    if _hopper_single_size_disable_max_autotune():
+        factors.append("hopper_single_size_no_max_autotune_v2")
     return factors
 
 
@@ -772,14 +774,45 @@ class InductorAdaptor(CompilerInterface):
             return contextlib.nullcontext()
 
 
+def _hopper_single_size_disable_max_autotune() -> bool:
+    """Keep cuBLASLt over Triton GEMM autotuning for single-size Hopper builds.
+
+    On sm_90+ (H100), Inductor's max_autotune benchmarks Triton GEMM kernels on
+    a hot 50 MB L2 cache and picks configs that regress on cold-L2 transformer
+    decode, while inflating compile time. Leaving coordinate_descent_tuning on
+    preserves PyTorch's M=1 aten.mm GEMV decomposition (fusing RMSNorm/GELU into
+    bandwidth-optimal reductions) and coordinates block tuning at M=16.
+    """
+    if "VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE" in os.environ:
+        return False
+    raw = os.environ.get("VLLM_HOPPER_COMPILE_SIZES", "1").strip().lower()
+    if raw in ("0", "false", "no", "off", "none"):
+        return False
+    from vllm.platforms import current_platform
+
+    return (
+        torch.version.hip is None
+        and current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
+    )
+
+
 def set_inductor_config(config: dict[str, Any], compile_range: Range) -> None:
     if compile_range.is_single_size():
         # for a specific batch size, tuning triton kernel parameters
         # can be beneficial
-        config["max_autotune"] = envs.VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE
-        config["coordinate_descent_tuning"] = (
-            envs.VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING
-        )
+        if _hopper_single_size_disable_max_autotune():
+            config["max_autotune"] = False
+            config["coordinate_descent_tuning"] = (
+                envs.VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING
+                if compile_range.end == 1
+                else False
+            )
+        else:
+            config["max_autotune"] = envs.VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE
+            config["coordinate_descent_tuning"] = (
+                envs.VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING
+            )
 
 
 @contextlib.contextmanager

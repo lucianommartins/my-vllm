@@ -2066,6 +2066,8 @@ class VllmConfig:
         else:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
+        self._maybe_enable_kv_sharing_fast_prefill()
+
         if self.cache_config.kv_sharing_fast_prefill:
             if (
                 self.speculative_config is not None
@@ -2646,6 +2648,46 @@ class VllmConfig:
                     cudagraph_capture_sizes += list(
                         range(256, max_cudagraph_capture_size + 1, 16)
                     )
+                if (
+                    os.environ.get("VLLM_GEMMA4_FINE_DECODE_GRAPHS", "1") != "0"
+                    and max_cudagraph_capture_size >= 16
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability((9, 0))
+                ):
+                    # Fine-grained exact batch sizes 1..16 eliminate 7-78% dummy
+                    # padding on non-pow2 concurrent decode waves (e.g. M=6->8,
+                    # M=12->16) and unlock specialized M=2..15 SM90a kernels.
+                    cudagraph_capture_sizes += [
+                        s for s in range(3, 16) if s <= max_num_tokens
+                    ]
+                if (
+                    os.environ.get("VLLM_GEMMA4_EXTENDED_PIECEWISE_GRAPHS", "1") != "0"
+                    and max_cudagraph_capture_size == 512
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability((9, 0))
+                ):
+                    # Coarse piecewise-only buckets above 512 eliminate the eager
+                    # Python dispatch cliff on mixed/prefill steps (4k/8k) while
+                    # leaving FULL decode graphs unchanged (<= max_num_seqs).
+                    cudagraph_capture_sizes += [
+                        s
+                        for s in (
+                            640,
+                            768,
+                            896,
+                            1024,
+                            1280,
+                            1536,
+                            1792,
+                            2048,
+                            3072,
+                            4096,
+                            4112,
+                            8192,
+                            8208,
+                        )
+                        if s <= max_num_tokens
+                    ]
                 # ensure max_num_tokens is captured if within max capture size
                 if (
                     max_num_tokens <= max_cudagraph_capture_size
@@ -3518,6 +3560,39 @@ class VllmConfig:
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.max_cudagraph_capture_size = 0
         compilation_config.cudagraph_capture_sizes = []
+
+    def _maybe_enable_kv_sharing_fast_prefill(self) -> None:
+        if (
+            self.cache_config.kv_sharing_fast_prefill
+            or os.environ.get("VLLM_GEMMA4_FAST_PREFILL", "1") == "0"
+            or self.model_config is None
+            or not self.use_v2_model_runner
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.model_config.pooler_config is not None
+            or (
+                self.speculative_config is not None
+                and self.speculative_config.uses_target_hidden_states
+            )
+        ):
+            return
+        hf_config = getattr(self.model_config, "hf_config", None)
+        archs = getattr(hf_config, "architectures", None) or []
+        if not any(
+            a in ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM")
+            for a in archs
+        ):
+            return
+        hf_text_config = getattr(self.model_config, "hf_text_config", None)
+        num_kv_shared_layers = getattr(hf_text_config, "num_kv_shared_layers", 0) or 0
+        if num_kv_shared_layers <= 0:
+            return
+        self.cache_config.kv_sharing_fast_prefill = True
+        self.cache_config.kv_sharing_fast_prefill_auto = True
+        logger.info_once(
+            "Auto-enabling kv_sharing_fast_prefill for %s (num_kv_shared_layers=%d).",
+            archs[0],
+            num_kv_shared_layers,
+        )
 
     def _validate_v2_model_runner(self) -> None:
         """Check for features not yet supported by the V2 model runner."""

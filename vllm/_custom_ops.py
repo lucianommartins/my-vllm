@@ -2447,7 +2447,7 @@ def moe_align_block_size(
     expert_map: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
 ) -> None:
-    if current_platform.is_xpu():
+    if scatter_idx is None or current_platform.is_xpu():
         if scatter_idx is not None:
             raise NotImplementedError("scatter_idx is not supported on XPU")
         torch.ops._moe_C.moe_align_block_size(

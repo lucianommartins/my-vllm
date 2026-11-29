@@ -851,15 +851,23 @@ def invoke_fused_moe_triton_kernel(
     HAS_BIAS = B_bias is not None
 
     config = config.copy()
+    config.pop("gemm2", None)
     config["SPLIT_K"] = 1
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
     if block_shape is not None:
         BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
+    allow_fp8_tma = bool(config.pop("USE_TMA", True))
+    explicit_tma_b = bool(config.pop("USE_TMA_B", False))
     use_tma_b = (
-        bool(config.pop("USE_TMA", True))
-        and use_fp8_w8a8
-        and block_shape is not None
-        and all(block_shape)
+        (
+            explicit_tma_b
+            or (
+                allow_fp8_tma
+                and use_fp8_w8a8
+                and block_shape is not None
+                and all(block_shape)
+            )
+        )
         and current_platform.is_cuda()
         and current_platform.is_device_capability(90)
         and B.device.type == "cuda"

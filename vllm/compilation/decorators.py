@@ -23,7 +23,8 @@ from vllm.config import (
     get_current_vllm_config,
     set_current_vllm_config,
 )
-from vllm.config.compilation import DynamicShapesType
+from vllm.config.compilation import CUDAGraphMode, DynamicShapesType
+from vllm.compilation import cuda_graph as _cg_mod
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
@@ -348,6 +349,62 @@ def _try_load_aot_compiled_fn(
         return None
 
 
+def _maybe_apply_hopper_default_compile_sizes(
+    compilation_config: Any, is_encoder: bool
+) -> None:
+    """Default specialized single-size decode graphs `[1, 4, 8, 16]` on sm_90+.
+
+    Only applies when the caller left `compile_sizes` unset/empty (`None` or
+    `[]`) and only for non-encoder `VLLM_COMPILE` inductor modules. Set
+    `VLLM_HOPPER_COMPILE_SIZES=0` to disable, or a comma-separated list of
+    integers to override.
+    """
+    if is_encoder or compilation_config.compile_sizes:
+        return
+    if compilation_config.mode != CompilationMode.VLLM_COMPILE:
+        return
+    if compilation_config.backend != "inductor":
+        return
+    raw = os.environ.get("VLLM_HOPPER_COMPILE_SIZES", "0").strip().lower()
+    if raw in ("0", "false", "no", "off", "none"):
+        return
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.platforms import current_platform
+
+    if (
+        torch.version.hip is not None
+        or not current_platform.is_cuda()
+        or not current_platform.has_device_capability(90)
+    ):
+        return
+    if raw in ("1", "true", "yes", "on", ""):
+        requested = [1, 4, 8, 16]
+    else:
+        requested = list(
+            dict.fromkeys(
+                int(tok.strip())
+                for tok in raw.split(",")
+                if tok.strip().isdigit() and int(tok.strip()) > 0
+            )
+        )
+    if not requested:
+        return
+    if compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+        cg_sizes = set(compilation_config.cudagraph_capture_sizes or ())
+        if not cg_sizes:
+            return
+        filtered = [s for s in requested if s in cg_sizes]
+    else:
+        filtered = requested
+    if filtered:
+        compilation_config.compile_sizes = filtered
+        logger.info_once(
+            "Enabled default Hopper sm_90+ specialized compile_sizes=%s "
+            "(override with VLLM_HOPPER_COMPILE_SIZES=0 or --compilation-config).",
+            tuple(filtered),
+        )
+
+
 def _support_torch_compile(
     cls: type[_T],
     dynamic_arg_dims: DynamicArgDims,
@@ -417,6 +474,10 @@ def _support_torch_compile(
         if self.do_not_compile:
             return
 
+        _maybe_apply_hopper_default_compile_sizes(
+            self.compilation_config, is_encoder=is_encoder
+        )
+
         self._dynamic_arg_dims = dynamic_arg_dims
 
         self.was_aot_compile_fn_loaded_from_disk = False
@@ -432,6 +493,28 @@ def _support_torch_compile(
         from vllm.compilation.backends import model_tag as _current_model_tag
 
         self._compile_tag = (cls.__name__ if is_encoder else "") or _current_model_tag
+        self._use_cg_partition_wrapper = bool(
+            self.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and self.compilation_config.use_inductor_graph_partition
+        )
+        self._cross_decoder_pw_replay = bool(
+            self._compile_tag == "cross_decoder"
+            and self.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and os.environ.get("VLLM_CROSS_DECODER_PW_REPLAY", "1") != "0"
+        )
+        self._cross_decoder_full_graph = bool(
+            self._compile_tag == "cross_decoder"
+            and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and self.compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+            and os.environ.get("VLLM_CROSS_DECODER_FULL_GRAPH", "1") != "0"
+        )
+        self._pw_replay_sigs: dict[Any, tuple[Any, ...]] = {}
+        self._pw_clear_gen: int = -1
+        self._pw_capture_args: dict[int, tuple[Any, ...]] = {}
+        self._full_replay_entries: dict[int, tuple[Any, Any, tuple[Any, ...]]] = {}
+        self._full_clear_gen: int = -1
+        self._full_armed_b_pad: int = 0
+        self._last_full_output: Any = None
 
         # Handled by monkeypatching `TorchCompileWithNoGuardsWrapper` into base class
         TorchCompileWithNoGuardsWrapper.__init__(
@@ -546,9 +629,113 @@ def _support_torch_compile(
         # if aot_compiled_fn is set, call it with partition wrapper context.
         # The partition wrapper must be active at runtime for CUDA graph
         # capture to work correctly with inductor graph partitioning.
-        if getattr(self, "aot_compiled_fn", None) is not None:
-            with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
-                return self.aot_compiled_fn(self, *args, **kwargs)
+        aot_fn = getattr(self, "aot_compiled_fn", None)
+        if aot_fn is not None:
+            if (
+                (self._cross_decoder_full_graph or self._cross_decoder_pw_replay)
+                and not kwargs
+                and is_forward_context_available()
+            ):
+                fc = get_forward_context()
+                cg_mode = fc.cudagraph_runtime_mode
+                cur_gen = _cg_mod._CUDAGRAPH_CLEAR_GEN
+                armed_b = self._full_armed_b_pad
+                if armed_b > 0:
+                    self._full_armed_b_pad = 0
+                    if (
+                        cg_mode != CUDAGraphMode.FULL
+                        and cur_gen == self._full_clear_gen
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        f_entry = self._full_replay_entries.get(armed_b)
+                        if f_entry is not None:
+                            fg, out_ref, f_sigs = f_entry
+                            if len(args) == len(f_sigs):
+                                f_matched = True
+                                for x, e in zip(args, f_sigs):
+                                    if e is None:
+                                        if x is not None:
+                                            f_matched = False
+                                            break
+                                    elif (
+                                        not isinstance(x, torch.Tensor)
+                                        or x.data_ptr() != e[0]
+                                        or x.shape != e[1]
+                                        or x.stride() != e[2]
+                                        or x.dtype != e[3]
+                                    ):
+                                        f_matched = False
+                                        break
+                                if f_matched:
+                                    fg.replay()
+                                    self._last_full_output = out_ref
+                                    return out_ref
+                bdesc = fc.batch_descriptor
+                if bdesc is not None and self._cross_decoder_pw_replay:
+                    if cg_mode == CUDAGraphMode.NONE:
+                        if (
+                            cur_gen == self._pw_clear_gen
+                            and not torch.cuda.is_current_stream_capturing()
+                        ):
+                            expected = self._pw_replay_sigs.get(bdesc)
+                            if expected is not None and len(args) == len(expected):
+                                matched = True
+                                for x, e in zip(args, expected):
+                                    if e is None:
+                                        if x is not None:
+                                            matched = False
+                                            break
+                                    elif (
+                                        not isinstance(x, torch.Tensor)
+                                        or x.data_ptr() != e[0]
+                                        or x.shape != e[1]
+                                        or x.stride() != e[2]
+                                        or x.dtype != e[3]
+                                    ):
+                                        matched = False
+                                        break
+                                if matched:
+                                    fc.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+                                    try:
+                                        if self._use_cg_partition_wrapper:
+                                            with maybe_use_cudagraph_partition_wrapper(
+                                                self.vllm_config
+                                            ):
+                                                return aot_fn(self, *args)
+                                        return aot_fn(self, *args)
+                                    finally:
+                                        fc.cudagraph_runtime_mode = CUDAGraphMode.NONE
+                    elif cg_mode == CUDAGraphMode.PIECEWISE:
+                        if self._use_cg_partition_wrapper:
+                            with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
+                                out = aot_fn(self, *args)
+                        else:
+                            out = aot_fn(self, *args)
+                        if cur_gen != self._pw_clear_gen:
+                            self._pw_replay_sigs.clear()
+                            self._pw_capture_args.clear()
+                            self._pw_clear_gen = cur_gen
+                        if all(x is None or isinstance(x, torch.Tensor) for x in args):
+                            if bdesc not in self._pw_replay_sigs:
+                                self._pw_replay_sigs[bdesc] = tuple(
+                                    None
+                                    if x is None
+                                    else (x.data_ptr(), x.shape, x.stride(), x.dtype)
+                                    for x in args
+                                )
+                            if (
+                                self._cross_decoder_full_graph
+                                and not self._full_replay_entries
+                                and 1 <= bdesc.num_tokens <= 16
+                                and bdesc.num_active_loras == 0
+                                and bdesc.num_tokens not in self._pw_capture_args
+                            ):
+                                self._pw_capture_args[bdesc.num_tokens] = args
+                        return out
+            if self._use_cg_partition_wrapper:
+                with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
+                    return aot_fn(self, *args, **kwargs)
+            return aot_fn(self, *args, **kwargs)
 
         ds_type = self.compilation_config.dynamic_shapes_config.type
         cache_dir = None

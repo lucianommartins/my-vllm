@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import deque
+import os
+
 import numpy as np
 import torch
 
-from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+from vllm.v1.worker.gpu.buffer_utils import (
+    StagedWriteTensor,
+    UvaBackedTensor,
+    _cached_sm80_ext,
+)
+
+
+_USE_DIRECT_UVA_ALL_TOKENS = os.environ.get("VLLM_DIRECT_UVA_TOKENS", "1") != "0"
 
 
 class RequestState:
@@ -27,7 +37,11 @@ class RequestState:
 
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
-        self.free_indices = list(range(max_num_reqs))
+        # FIFO free-slot queue maximizes reuse distance so freed rows are
+        # quiescent (>= 4 steps since last GPU touch) before direct UVA writes.
+        self.free_indices: deque[int] = deque(range(max_num_reqs))
+        self._step_counter: int = 0
+        self._slot_freed_step = np.full(max_num_reqs, -1000, dtype=np.int64)
 
         # NOTE(woosuk): This tensor can be extremely large (e.g., several GBs)
         # depending on the configured max_num_reqs and max_model_len.
@@ -51,6 +65,9 @@ class RequestState:
         # must treat prompt and output tokens separately.
         self.prompt_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
         self.prefill_len = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
+        self._prompt_len_dirty = False
+        self._prefill_len_dirty = False
+        self._static_prefill_dirty = True
         # total_len = prompt_len + output_len. It grows as the request progresses.
         self.total_len = StagedWriteTensor(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -88,6 +105,9 @@ class RequestState:
     def num_reqs(self) -> int:
         return len(self.req_id_to_index)
 
+    def advance_step(self) -> None:
+        self._step_counter += 1
+
     def add_request(
         self,
         req_id: str,
@@ -97,19 +117,29 @@ class RequestState:
         max_tokens: int,
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
-        req_idx = self.free_indices.pop()
+        req_idx = self.free_indices.popleft()
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
-        self.prompt_len.np[req_idx] = prompt_len
+        if self.prompt_len.np[req_idx] != prompt_len:
+            self.prompt_len.np[req_idx] = prompt_len
+            self._prompt_len_dirty = True
         prefill_len = len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"
         )
-        self.prefill_len.np[req_idx] = prefill_len
+        if self.prefill_len.np[req_idx] != prefill_len:
+            self.prefill_len.np[req_idx] = prefill_len
+            self._prefill_len_dirty = True
+            self._static_prefill_dirty = True
         self.total_len.stage_write_elem(req_idx, prefill_len)
-        self.all_token_ids.stage_write(req_idx, 0, all_token_ids)
+        if not (
+            _USE_DIRECT_UVA_ALL_TOKENS
+            and (self._step_counter - int(self._slot_freed_step[req_idx])) >= 4
+            and self.all_token_ids.write_uva_direct(req_idx, 0, all_token_ids)
+        ):
+            self.all_token_ids.stage_write(req_idx, 0, all_token_ids)
         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
         self.num_computed_tokens_np[req_idx] = num_computed_tokens
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
@@ -118,11 +148,43 @@ class RequestState:
             self.draft_tokens[req_idx].zero_()
 
     def apply_staged_writes(self) -> None:
-        self.prompt_len.copy_to_uva()
-        self.prefill_len.copy_to_uva()
-        self.total_len.apply_write()
+        if self._prompt_len_dirty:
+            self.prompt_len.copy_to_uva()
+            self._prompt_len_dirty = False
+        if self._prefill_len_dirty:
+            self.prefill_len.copy_to_uva()
+            self._prefill_len_dirty = False
+        tl = self.total_len
+        nct = self.num_computed_tokens
+        if (
+            self.device.type == "cuda"
+            and len(tl._staged_write_indices) == 1
+            and len(nct._staged_write_indices) == 1
+            and tl._staged_write_len == 1
+            and nct._staged_write_len == 1
+            and len(tl._staged_write_contents) == 1
+            and len(nct._staged_write_contents) == 1
+            and tl._staged_write_starts[0] == 0
+            and nct._staged_write_starts[0] == 0
+            and not tl._staged_write_chunks
+            and not nct._staged_write_chunks
+            and (ext := _cached_sm80_ext()) is not None
+            and hasattr(ext, "write_two_i32")
+        ):
+            ext.write_two_i32(
+                tl.gpu,
+                tl._staged_write_indices[0],
+                tl._staged_write_contents[0],
+                nct.gpu,
+                nct._staged_write_indices[0],
+                nct._staged_write_contents[0],
+            )
+            tl.clear_staged_writes()
+            nct.clear_staged_writes()
+        else:
+            tl.apply_write()
+            nct.apply_write()
         self.all_token_ids.apply_write()
-        self.num_computed_tokens.apply_write()
 
     def remove_request(self, req_id: str) -> int | None:
         """Return the freed slot index, or None if the request was not found."""
@@ -130,5 +192,6 @@ class RequestState:
         if req_idx is None:
             return None
         self.index_to_req_id.pop(req_idx, None)
+        self._slot_freed_step[req_idx] = self._step_counter
         self.free_indices.append(req_idx)
         return req_idx

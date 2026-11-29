@@ -22,11 +22,13 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.offloader.base import get_offloader
+import vllm.model_executor.offloader.base as _offloader_base
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
+_CUDAGRAPH_CLEAR_GEN = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +174,8 @@ class CUDAGraphWrapper:
     @classmethod
     def clear_all_graphs(cls) -> None:
         """Clear captured graphs from all CUDAGraphWrapper instances."""
+        global _CUDAGRAPH_CLEAR_GEN
+        _CUDAGRAPH_CLEAR_GEN += 1
         for instance in list(cls._all_instances):
             instance.clear_graphs()
 
@@ -230,6 +234,8 @@ class CUDAGraphWrapper:
         return self
 
     def clear_graphs(self) -> None:
+        global _CUDAGRAPH_CLEAR_GEN
+        _CUDAGRAPH_CLEAR_GEN += 1
         self.concrete_cudagraph_entries.clear()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
@@ -240,7 +246,6 @@ class CUDAGraphWrapper:
             return self.runnable(*args, **kwargs)
 
         forward_context = get_forward_context()
-        batch_descriptor = forward_context.batch_descriptor
         cudagraph_runtime_mode = forward_context.cudagraph_runtime_mode
 
         if (
@@ -255,14 +260,14 @@ class CUDAGraphWrapper:
             # runtime modes.
             return self.runnable(*args, **kwargs)
 
+        batch_descriptor = forward_context.batch_descriptor
         assert batch_descriptor is not None
-        if batch_descriptor not in self.concrete_cudagraph_entries:
+        entries = self.concrete_cudagraph_entries
+        entry = entries.get(batch_descriptor)
+        if entry is None:
             # create a new entry for this batch descriptor
-            self.concrete_cudagraph_entries[batch_descriptor] = CUDAGraphEntry(
-                batch_descriptor=batch_descriptor
-            )
-
-        entry = self.concrete_cudagraph_entries[batch_descriptor]
+            entry = CUDAGraphEntry(batch_descriptor=batch_descriptor)
+            entries[batch_descriptor] = entry
 
         if entry.cudagraph is None:
             if self.cudagraph_options.debug_log_enable:
@@ -357,6 +362,8 @@ class CUDAGraphWrapper:
 
         # Sync offloader before replay - ensures any external dependencies
         # from pre-capture prefetches are satisfied.
-        get_offloader().sync_prev_onload()
+        offloader = _offloader_base._instance
+        if type(offloader) is not NoopOffloader:
+            get_offloader().sync_prev_onload()
         entry.cudagraph.replay()
         return entry.output

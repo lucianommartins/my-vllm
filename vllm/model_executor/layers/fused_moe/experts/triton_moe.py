@@ -1,8 +1,97 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
 import torch
+
+# Hoisted Gemma-4 26B-A4B SM90a fast-path flags & lazy caches (zero 30x/step env/import lookups)
+_G4_TMA_DEC_ENABLED = os.environ.get("VLLM_GEMMA4_26B_MOE_TMA_DECODE", "1") != "0"
+_G4_TMA_DEC_MIN_M = int(os.environ.get("VLLM_GEMMA4_26B_MOE_TMA_DECODE_MIN_M", "2"))
+_G4_TMA_DEC_MAX_M = int(os.environ.get("VLLM_GEMMA4_26B_MOE_TMA_DECODE_MAX_M", "192"))
+_G4_MOE_SM90_ENABLED = os.environ.get("VLLM_GEMMA4_26B_MOE_SM90", "1") != "0"
+_G4_MOE_SM90_MAX_M = int(os.environ.get("VLLM_GEMMA4_26B_MOE_SM90_MAX_M", "96"))
+_G4_MOE_SM90_VARIANT = int(os.environ.get("VLLM_GEMMA4_26B_MOE_SM90_VARIANT", "1"))
+_G4_TRITON_FAST_ENABLED = os.environ.get("VLLM_GEMMA4_26B_MOE_TRITON_FAST", "1") != "0"
+_G4_ANY_FAST_ENABLED = _G4_TMA_DEC_ENABLED or _G4_MOE_SM90_ENABLED or _G4_TRITON_FAST_ENABLED
+
+_G4_TMA_DEC_CACHE = None
+_G4_MOE_SM90_CACHE = None
+_G4_PREFILL_TRITON_CACHE = None
+_G4_DEFER_MOE_SUM_OP = None
+_G4_SM90_DEV_OK: dict[int, bool] = {}
+
+
+def _g4_try_defer_moe_sum(cache3: torch.Tensor) -> bool:
+    global _G4_DEFER_MOE_SUM_OP
+    op = _G4_DEFER_MOE_SUM_OP
+    if op is None:
+        if not hasattr(torch.ops.vllm, "gemma4_26b_try_defer_moe_sum"):
+            return False
+        op = torch.ops.vllm.gemma4_26b_try_defer_moe_sum
+        _G4_DEFER_MOE_SUM_OP = op
+    return bool(op(cache3))
+
+
+def _g4_is_sm90_dev(dev: torch.device, check_fn) -> bool:
+    if not dev.type == "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    ok = _G4_SM90_DEV_OK.get(idx)
+    if ok is None:
+        ok = bool(check_fn(dev))
+        _G4_SM90_DEV_OK[idx] = ok
+    return ok
+
+
+def _g4_get_tma_dec():
+    global _G4_TMA_DEC_CACHE
+    c = _G4_TMA_DEC_CACHE
+    if c is None:
+        from vllm._gemma4_26b_moe_tma_decode_sm90 import (
+            _is_sm90 as _is_sm90_tma_dec,
+            get_moe_tma_decode_sm90_ext,
+            try_gemma4_26b_moe_tma_decode_sm90,
+        )
+        c = (get_moe_tma_decode_sm90_ext, _is_sm90_tma_dec, try_gemma4_26b_moe_tma_decode_sm90)
+        _G4_TMA_DEC_CACHE = c
+    return c
+
+
+def _g4_get_moe_sm90():
+    global _G4_MOE_SM90_CACHE
+    c = _G4_MOE_SM90_CACHE
+    if c is None:
+        from vllm._gemma4_26b_moe_sm90_ops import (
+            gemma4_26b_moe_decode_sm90,
+            is_sm90_device,
+        )
+        c = (gemma4_26b_moe_decode_sm90, is_sm90_device)
+        _G4_MOE_SM90_CACHE = c
+    return c
+
+
+def _g4_get_prefill_triton():
+    global _G4_PREFILL_TRITON_CACHE
+    c = _G4_PREFILL_TRITON_CACHE
+    if c is None:
+        from vllm._gemma4_26b_moe_fused_triton import (
+            gemma4_26b_moe_triton_fast,
+            is_sm90_cuda,
+            min_triton_fast_m,
+        )
+        from vllm._gemma4_26b_moe_prefill_sm90 import (
+            try_gemma4_26b_moe_prefill_sm90,
+        )
+        c = (
+            try_gemma4_26b_moe_prefill_sm90,
+            gemma4_26b_moe_triton_fast,
+            is_sm90_cuda,
+            int(min_triton_fast_m()),
+        )
+        _G4_PREFILL_TRITON_CACHE = c
+    return c
+
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
@@ -319,15 +408,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if global_num_experts == -1:
             global_num_experts = E
 
-        config = try_get_optimal_moe_config(
-            w1.size(),
-            w2.size(),
-            top_k_num,
-            self.quant_config.config_name(hidden_states.dtype),
-            num_tokens,
-            block_shape=self.block_shape,
-        )
-
         if hidden_states.dtype == torch.bfloat16:
             compute_type = tl.bfloat16
         elif hidden_states.dtype == torch.float16:
@@ -356,6 +436,135 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
                 "router weights on the input nor LoRA."
             )
+
+        if (
+            _G4_ANY_FAST_ENABLED
+            and E == 128
+            and N == 1408
+            and K == 2816
+            and top_k_num == 8
+            and hidden_states.dtype == torch.bfloat16
+            and w1.dtype == torch.bfloat16
+            and w2.dtype == torch.bfloat16
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and topk_ids.is_contiguous()
+            and topk_weights.is_contiguous()
+            and topk_weights.dtype == torch.float32
+            and activation == MoEActivation.GELU_TANH
+            and self.quant_dtype is None
+            and not self.quant_config.is_quantized
+            and not self.quantization_emulation
+            and a1q_scale is None
+            and a2_scale is None
+            and self.w1_bias is None
+            and self.w2_bias is None
+            and self._lora_context is None
+            and expert_map is None
+            and not hooked
+            and not apply_router_weight_on_input
+        ):
+            dev = hidden_states.device
+            if (
+                _G4_TMA_DEC_ENABLED
+                and _G4_TMA_DEC_MIN_M <= num_tokens <= _G4_TMA_DEC_MAX_M
+                and topk_ids.dtype == torch.int32
+                and hidden_states.is_contiguous()
+                and intermediate_cache2.is_contiguous()
+                and intermediate_cache3.is_contiguous()
+                and output.is_contiguous()
+                and intermediate_cache2.data_ptr() != intermediate_cache3.data_ptr()
+                and intermediate_cache3.data_ptr() != output.data_ptr()
+            ):
+                get_ext_tm, is_sm90_tm, try_tm = _g4_get_tma_dec()
+                if _g4_is_sm90_dev(dev, is_sm90_tm) and get_ext_tm() is not None:
+                    defer_tm = _g4_try_defer_moe_sum(intermediate_cache3)
+                    if try_tm(
+                        output,
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        intermediate_cache2,
+                        intermediate_cache3,
+                        skip_sum=defer_tm,
+                    ):
+                        return
+
+            if _G4_MOE_SM90_ENABLED and 1 <= num_tokens <= _G4_MOE_SM90_MAX_M:
+                decode_sm90, is_sm90_dec = _g4_get_moe_sm90()
+                if _g4_is_sm90_dev(dev, is_sm90_dec):
+                    variant = _G4_MOE_SM90_VARIANT
+                    if num_tokens == 1 and variant == 0:
+                        inter_buf = _resize_cache(workspace2, (num_tokens * top_k_num, cache2_dim))
+                        cache3_buf = intermediate_cache3
+                        safe = inter_buf.data_ptr() != output.data_ptr()
+                    else:
+                        inter_buf = intermediate_cache2
+                        cache3_buf = intermediate_cache3
+                        safe = (
+                            inter_buf.is_contiguous()
+                            and cache3_buf.is_contiguous()
+                            and output.is_contiguous()
+                            and inter_buf.data_ptr() != cache3_buf.data_ptr()
+                            and cache3_buf.data_ptr() != output.data_ptr()
+                        )
+                    if safe:
+                        eff_variant = variant
+                        if variant == 1 and _g4_try_defer_moe_sum(cache3_buf):
+                            eff_variant = 11
+                        decode_sm90(
+                            output,
+                            hidden_states,
+                            w1,
+                            w2,
+                            topk_ids,
+                            topk_weights,
+                            inter_buf,
+                            cache3_buf,
+                            variant=eff_variant,
+                        )
+                        return
+
+            if _G4_TRITON_FAST_ENABLED and num_tokens >= 2:
+                try_pf, triton_fast, is_sm90_pf, min_tf_m = _g4_get_prefill_triton()
+                if num_tokens >= min_tf_m and _g4_is_sm90_dev(dev, is_sm90_pf):
+                    defer = _g4_try_defer_moe_sum(intermediate_cache3)
+                    if try_pf(
+                        output,
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        workspace13,
+                        intermediate_cache3,
+                        skip_sum=defer,
+                    ):
+                        return
+                    triton_fast(
+                        output,
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        intermediate_cache1,
+                        intermediate_cache2,
+                        intermediate_cache3,
+                        skip_sum=defer,
+                    )
+                    return
+
+        config = try_get_optimal_moe_config(
+            w1.size(),
+            w2.size(),
+            top_k_num,
+            self.quant_config.config_name(hidden_states.dtype),
+            num_tokens,
+            block_shape=self.block_shape,
+        )
 
         # Under EP, drop the top-k slots routed to remote experts at alignment
         # time instead of launching `off_experts == -1` GEMM blocks that only
@@ -554,6 +763,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # sorted_token_ids_lora computed above. Same dual-stream pattern as
         # the w13 pair: base GEMM on default stream, LoRA delta on aux,
         # join via .add_() into intermediate_cache3.
+        w2_config = config.get("gemm2", config)
+
         def _base_w2_fn():
             invoke_fused_moe_triton_kernel(
                 qintermediate_cache2,
@@ -568,7 +779,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 not hooked
                 and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
                 1,
-                config,
+                w2_config,
                 compute_type=compute_type,
                 use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
                 use_int8_w8a8=self.quant_config.use_int8_w8a8,

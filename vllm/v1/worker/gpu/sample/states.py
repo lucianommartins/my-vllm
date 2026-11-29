@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import random
+
 import numpy as np
 import torch
 
@@ -10,8 +12,8 @@ from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 
 NO_LOGPROBS = -1
-_NP_INT64_MIN = np.iinfo(np.int64).min
-_NP_INT64_MAX = np.iinfo(np.int64).max
+_INT64_SIGN_OFFSET = 1 << 63
+_getrandbits = random.getrandbits
 
 
 class SamplingStates:
@@ -37,32 +39,84 @@ class SamplingStates:
         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
         # -1 means no logprobs are requested.
         self.num_logprobs.fill(NO_LOGPROBS)
+        self._has_any_logprobs = False
+        self.epoch = 0
+        self._dirty_mask = 0
+        self._static_dirty_mask = 0x1F
+        self._uva_buffers = (
+            self.temperature,
+            self.top_p,
+            self.top_k,
+            self.min_p,
+            self.seeds,
+        )
+        self._py_temp = [0.0] * max_num_reqs
+        self._py_top_p = [1.0] * max_num_reqs
+        self._py_top_k = [self.vocab_size] * max_num_reqs
+        self._py_min_p = [0.0] * max_num_reqs
+        self._py_seeds = [0] * max_num_reqs
+        self._py_seeds_set = [False] * max_num_reqs
+        self._py_num_logprobs = [NO_LOGPROBS] * max_num_reqs
+
+    def _set_uva(self, idx: int, req_idx: int, value: float | int) -> None:
+        buf = self._uva_buffers[idx]
+        if buf.np[req_idx] != value:
+            buf.np[req_idx] = value
+            bit = 1 << idx
+            self._dirty_mask |= bit
+            self._static_dirty_mask |= bit
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        self.epoch += 1
         temperature = sampling_params.temperature
         top_k = sampling_params.top_k
         top_p = sampling_params.top_p
         min_p = sampling_params.min_p
-
-        self.temperature.np[req_idx] = temperature
-        self.top_p.np[req_idx] = top_p
         if top_k <= 0 or top_k > self.vocab_size:
             top_k = self.vocab_size
-        self.top_k.np[req_idx] = top_k
-        self.min_p.np[req_idx] = min_p
+
+        dirty = self._dirty_mask
+        if self._py_temp[req_idx] != temperature:
+            self._py_temp[req_idx] = temperature
+            self.temperature.np[req_idx] = temperature
+            dirty |= 1
+        if self._py_top_p[req_idx] != top_p:
+            self._py_top_p[req_idx] = top_p
+            self.top_p.np[req_idx] = top_p
+            dirty |= 2
+        if self._py_top_k[req_idx] != top_k:
+            self._py_top_k[req_idx] = top_k
+            self.top_k.np[req_idx] = top_k
+            dirty |= 4
+        if self._py_min_p[req_idx] != min_p:
+            self._py_min_p[req_idx] = min_p
+            self.min_p.np[req_idx] = min_p
+            dirty |= 8
 
         seed = sampling_params.seed
-        self.seeds_set[req_idx] = seed is not None
-        if seed is None:
-            seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX)
-        self.seeds.np[req_idx] = seed
+        is_seed_set = seed is not None
+        if self._py_seeds_set[req_idx] != is_seed_set:
+            self._py_seeds_set[req_idx] = is_seed_set
+            self.seeds_set[req_idx] = is_seed_set
+        if not is_seed_set:
+            seed = _getrandbits(64) - _INT64_SIGN_OFFSET
+        if self._py_seeds[req_idx] != seed:
+            self._py_seeds[req_idx] = seed
+            self.seeds.np[req_idx] = seed
+            dirty |= 16
+        self._dirty_mask = dirty
+        self._static_dirty_mask |= dirty
 
         num_logprobs = sampling_params.logprobs
         if num_logprobs is None:
             num_logprobs = NO_LOGPROBS
-        elif num_logprobs == -1:
-            num_logprobs = self.vocab_size
-        self.num_logprobs[req_idx] = num_logprobs
+        else:
+            self._has_any_logprobs = True
+            if num_logprobs == -1:
+                num_logprobs = self.vocab_size
+        if self._py_num_logprobs[req_idx] != num_logprobs:
+            self._py_num_logprobs[req_idx] = num_logprobs
+            self.num_logprobs[req_idx] = num_logprobs
 
         return temperature != 0.0 and (
             temperature != 1.0
@@ -72,11 +126,13 @@ class SamplingStates:
         )
 
     def apply_staged_writes(self) -> None:
-        self.temperature.copy_to_uva()
-        self.top_p.copy_to_uva()
-        self.top_k.copy_to_uva()
-        self.min_p.copy_to_uva()
-        self.seeds.copy_to_uva()
+        mask = self._dirty_mask
+        if not mask:
+            return
+        for idx, buf in enumerate(self._uva_buffers):
+            if mask & (1 << idx):
+                buf.copy_to_uva()
+        self._dirty_mask = 0
 
     def apply_temperature(
         self,
@@ -142,4 +198,6 @@ class SamplingStates:
         return bool(np.any(self.seeds_set[idx_mapping_np]))
 
     def max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int:
+        if not self._has_any_logprobs:
+            return NO_LOGPROBS
         return int(np.max(self.num_logprobs[idx_mapping_np]))

@@ -5,6 +5,8 @@
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -42,6 +44,9 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
+    _get_fa2_varlen_fwd,
+    _get_sm80_ext_fast,
+    _run_sm80_fa2_tail,
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import (
@@ -57,6 +62,23 @@ logger = init_logger(__name__)
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+# Gemma4 checkpoints get the sliding-window work split (see builder).
+_GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_text", "gemma4_unified")
+
+_FA3_FWD_CACHE = None
+_FA3_FWD_INITIALIZED = False
+
+
+def _get_fa3_fwd():
+    global _FA3_FWD_CACHE, _FA3_FWD_INITIALIZED
+    if not _FA3_FWD_INITIALIZED:
+        _FA3_FWD_INITIALIZED = True
+        try:
+            import vllm.vllm_flash_attn  # noqa: F401
+            _FA3_FWD_CACHE = torch.ops._vllm_fa3_C.fwd
+        except Exception:
+            _FA3_FWD_CACHE = None
+    return _FA3_FWD_CACHE
 
 
 @dataclass
@@ -91,6 +113,36 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # Gemma4 sliding-window groups: split the window, not the sequence,
+    # across the 3D segments (unified_attention segment_sliding_window).
+    segment_sliding_window: bool = False
+    # Leading pure-decode request prefix count in mixed prefill+decode batches.
+    num_decode_reqs: int = 0
+    cu_seqlens_q_prefill: torch.Tensor | None = None
+    # Pure-prefill or mixed (leading decode + fresh uncached prefill) tail-only KV flag.
+    sliding_tail_contig_num_reqs: int = 0
+    sliding_tail_contig_mixed: bool = False
+
+
+_MIXED_TAIL_AUX_STREAMS: dict[
+    int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+] = {}
+
+
+def _get_mixed_tail_aux(
+    device: torch.device,
+) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+    dev_idx = 0 if device.index is None else int(device.index)
+    entry = _MIXED_TAIL_AUX_STREAMS.get(dev_idx)
+    if entry is None:
+        with torch.cuda.device(device):
+            entry = (
+                torch.cuda.Stream(device=device, priority=-1),
+                torch.cuda.Event(enable_timing=False),
+                torch.cuda.Event(enable_timing=False),
+            )
+        _MIXED_TAIL_AUX_STREAMS[dev_idx] = entry
+    return entry
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -116,6 +168,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
         self.num_heads_kv = kv_cache_spec.num_kv_heads
         self.headdim = kv_cache_spec.head_size
+        self.segment_sliding_window = (
+            current_platform.is_cuda()
+            and model_config.hf_config.model_type in _GEMMA4_MODEL_TYPES
+            and getattr(kv_cache_spec, "sliding_window", None) is not None
+        )
+        if self.segment_sliding_window:
+            logger.info_once("Triton attention: Gemma4 sliding-window split on.")
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -154,11 +213,38 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
         # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
         self.max_seqs_64_segments = 0
-        if current_platform.is_cuda() and current_platform.is_device_capability(
-            (12, 0)
+        if current_platform.is_cuda() and (
+            current_platform.is_device_capability((12, 0))
+            # Gemma4 on A100/H100: global layers (1-2 KV heads) launch only 16-32
+            # programs per sequence at 16 segments; 64 fills the SMs.
+            or (
+                current_platform.has_device_capability((8, 0))
+                and kv_cache_spec.sliding_window is None
+                and model_config.hf_config.model_type in _GEMMA4_MODEL_TYPES
+            )
         ):
             self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
+            )
+            if (
+                current_platform.is_device_capability((8, 0))
+                and self.max_seqs_64_segments > 0
+            ):
+                logger.info_once(
+                    "Triton attention: Gemma4 64-segment decode on (max_seqs=%d).",
+                    self.max_seqs_64_segments,
+                )
+        self.is_sm80_gemma4_sliding = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability((8, 0))
+            and model_config.hf_config.model_type in _GEMMA4_MODEL_TYPES
+            and kv_cache_spec.sliding_window is not None
+            and self.num_heads_kv == 8
+            and self.headdim == 256
+        )
+        if self.is_sm80_gemma4_sliding:
+            logger.info_once(
+                "Triton attention: Gemma4 wave-aware sliding 3D decode on."
             )
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
@@ -208,10 +294,46 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             dtype=torch.float32,
             device=device,
         )
+        self._segm_max_rows = self.softmax_segm_max.shape[0]
+        self._segm_views: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = {}
+        if self.max_seqs_64_segments > 0 or self.is_sm80_gemma4_sliding:
+            segm_dim = self.softmax_segm_output.shape[-1]
+            for seg in (NUM_PAR_SOFTMAX_SEGMENTS, 8, 4):
+                seg_out = self.softmax_segm_output.view(
+                    -1, self.num_heads_q, seg, segm_dim
+                )
+                self._segm_views[seg] = (
+                    seg_out,
+                    self.softmax_segm_max.view(-1, self.num_heads_q, seg),
+                    self.softmax_segm_expsum.view(-1, self.num_heads_q, seg),
+                    seg_out.shape[0],
+                )
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
         self.supports_draft_decode_metadata_update = self.rswa_window is None
+        _hf_cfg = getattr(model_config, "hf_text_config", model_config.hf_config)
+        _is_sm90_gemma4_sliding = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability((9, 0))
+            and model_config.hf_config.model_type in _GEMMA4_MODEL_TYPES
+            and kv_cache_spec.sliding_window is not None
+            and self.num_heads_kv == 8
+            and self.headdim == 256
+        )
+        self._allow_sliding_tail_contig = (
+            (self.is_sm80_gemma4_sliding or _is_sm90_gemma4_sliding)
+            and self.rswa_window is None
+            and not bool(vllm_config.cache_config.enable_prefix_caching)
+            and int(getattr(_hf_cfg, "num_kv_shared_layers", 0) or 0) == 0
+            and (self.block_size & (self.block_size - 1)) == 0
+            and os.environ.get("VLLM_GEMMA4_SLIDING_TAIL_CONTIG", "1") != "0"
+        )
+        self._allow_sliding_tail_contig_mixed = (
+            self._allow_sliding_tail_contig
+            and _is_sm90_gemma4_sliding
+            and os.environ.get("VLLM_GEMMA4_SLIDING_TAIL_CONTIG_MIXED", "1") != "0"
+        )
         self.persistent_rswa_prefix_lens: torch.Tensor | None = None
         if self.rswa_window is not None:
             self.persistent_rswa_prefix_lens = torch.empty(
@@ -260,24 +382,39 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            segment_sliding_window=self.segment_sliding_window,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
-            or self.softmax_segm_max.shape[0] < num_actual_tokens
+            or self._segm_max_rows < num_actual_tokens
         ):
             # The 16-segment grid fills the SMs, or the 64-segment rows cannot
             # hold every query token: same scratch, 16-segment layout.
             segments = NUM_PAR_SOFTMAX_SEGMENTS
+            seg_out, seg_max, seg_expsum, _ = self._segm_views[segments]
             attn_metadata.num_par_softmax_segments = segments
-            attn_metadata.softmax_segm_output = self.softmax_segm_output.view(
-                -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
-            )
-            attn_metadata.softmax_segm_max = self.softmax_segm_max.view(
-                -1, self.num_heads_q, segments
-            )
-            attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
-                -1, self.num_heads_q, segments
-            )
+            attn_metadata.softmax_segm_output = seg_out
+            attn_metadata.softmax_segm_max = seg_max
+            attn_metadata.softmax_segm_expsum = seg_expsum
+        elif self.is_sm80_gemma4_sliding:
+            n_rows = max(seq_lens.shape[0], num_actual_tokens)
+            if 9 <= n_rows <= 16:
+                segments = 8
+                target_thresh = 16
+            elif 25 <= n_rows <= 36:
+                segments = 4
+                target_thresh = 36
+            else:
+                segments = 0
+                target_thresh = 16
+            if segments > 0:
+                seg_out, seg_max, seg_expsum, seg_rows = self._segm_views[segments]
+                if seg_rows >= n_rows:
+                    attn_metadata.seq_threshold_3D = target_thresh
+                    attn_metadata.num_par_softmax_segments = segments
+                    attn_metadata.softmax_segm_output = seg_out
+                    attn_metadata.softmax_segm_max = seg_max
+                    attn_metadata.softmax_segm_expsum = seg_expsum
 
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:
@@ -296,6 +433,75 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             persistent_prefix_lens.copy_(rswa_prefix_lens[:num_reqs])
             attn_metadata.rswa_prefix_lens = persistent_prefix_lens
             attn_metadata.rswa_window = self.rswa_window
+
+        q_loc_list: list[int] | None = None
+        if max_query_len > 1 and num_reqs > 1:
+            q_loc_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+            if (
+                q_loc_cpu is not None
+                and q_loc_cpu.numel() >= num_reqs + 1
+                and query_start_loc.shape[0] >= num_reqs + 1
+                and seq_lens.shape[0] == num_reqs
+            ):
+                q_loc_list = q_loc_cpu[: num_reqs + 1].tolist()
+                num_dec = 0
+                while (
+                    num_dec < num_reqs
+                    and (q_loc_list[num_dec + 1] - q_loc_list[num_dec]) == 1
+                ):
+                    num_dec += 1
+                if (
+                    0 < num_dec < num_reqs
+                    and q_loc_list[num_dec] == num_dec
+                    and attn_metadata.softmax_segm_max.shape[0] >= num_dec
+                    and all(
+                        (q_loc_list[i + 1] - q_loc_list[i]) >= 1
+                        for i in range(num_dec, num_reqs)
+                    )
+                ):
+                    attn_metadata.num_decode_reqs = num_dec
+                    cp_cache = getattr(common_attn_metadata, "_step_cu_prefill_cache", None)
+                    cp_key = (query_start_loc.data_ptr(), num_dec, num_reqs)
+                    cu_prefill = cp_cache.get(cp_key) if cp_cache is not None else None
+                    if cu_prefill is None:
+                        cu_prefill = query_start_loc[num_dec : num_reqs + 1] - num_dec
+                        if cu_prefill.dtype != torch.int32:
+                            cu_prefill = cu_prefill.to(torch.int32)
+                        if cp_cache is not None:
+                            cp_cache[cp_key] = cu_prefill
+                    attn_metadata.cu_seqlens_q_prefill = cu_prefill
+
+        if (
+            self._allow_sliding_tail_contig
+            and not fast_build
+            and common_attn_metadata.causal is True
+            and 1 <= num_reqs <= 32
+            and max_query_len > 1024
+            and common_attn_metadata.seq_lens_cpu_upper_bound is not None
+            and common_attn_metadata.seq_lens_cpu_upper_bound.numel() >= num_reqs
+            and attn_metadata.mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and query_start_loc.dtype is torch.int32
+        ):
+            seq_ub_list = common_attn_metadata.seq_lens_cpu_upper_bound[
+                :num_reqs
+            ].tolist()
+            if sum(seq_ub_list) == num_actual_tokens:
+                attn_metadata.sliding_tail_contig_num_reqs = num_reqs
+            elif (
+                self._allow_sliding_tail_contig_mixed
+                and 0 < attn_metadata.num_decode_reqs < num_reqs
+                and (num_actual_tokens - attn_metadata.num_decode_reqs) >= 8192
+                and attn_metadata.cu_seqlens_q_prefill is not None
+                and q_loc_list is not None
+                and q_loc_list[num_reqs] == num_actual_tokens
+                and all(
+                    seq_ub_list[i] == (q_loc_list[i + 1] - q_loc_list[i])
+                    for i in range(attn_metadata.num_decode_reqs, num_reqs)
+                )
+            ):
+                attn_metadata.sliding_tail_contig_num_reqs = num_reqs
+                attn_metadata.sliding_tail_contig_mixed = True
 
         return attn_metadata
 
@@ -576,6 +782,217 @@ class TritonAttentionImpl(AttentionImpl):
         else:
             self.use_td = td_override
         self._set_kv_ptr_range = current_platform.is_rocm()
+        self._is_kv_quant_none = self._kv_quant_mode == KVQuantMode.NONE
+        self._use_kv_views_cache = not self._set_kv_ptr_range and self._is_kv_quant_none
+        self._is_encoder = self.attn_type in (
+            AttentionType.ENCODER_ONLY,
+            AttentionType.ENCODER,
+        )
+        self._win_left, self._win_right = self.sliding_window
+        self._cached_kv_obj = None
+        self._cached_kv_ptr = 0
+        self._cached_kv_shape = None
+        self._cached_kv_key = None
+        self._cached_kv_views = None
+        self._cached_kv_k = None
+        self._cached_kv_v = None
+        is_sm80_cuda = (
+            current_platform.is_cuda()
+            and current_platform.has_device_capability((8, 0))
+            and not self._set_kv_ptr_range
+        )
+        self._sm80_use_kv_update = (
+            is_sm80_cuda
+            and self._is_kv_quant_none
+            and not self._is_encoder
+        )
+        self._sm80_fast_layer = (
+            is_sm80_cuda
+            and not envs.VLLM_BATCH_INVARIANT
+            and not self.use_td
+            and self._is_kv_quant_none
+            and not self._is_encoder
+            and (
+                (self.head_size in (256, 512) and self.num_queries_per_kv == 8)
+                or (self.head_size == 512 and self.num_queries_per_kv == 16 and self.num_kv_heads == 1)
+            )
+            and self.logits_soft_cap <= 0
+            and self.alibi_slopes is None
+            and not self.use_alibi_sqrt
+            and self.sinks is None
+            and self.chunk_lookback < 0
+            and self._win_right in (-1, 0)
+        )
+        self._sm80_dispatch_fn = None
+        self._keqv_inv_k_norm = 0.0
+        self._sm80_kv_update_fn = None
+        self._sm80_fa2_fwd = None
+        is_sm90_cuda = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(90)
+            and not self._set_kv_ptr_range
+            and os.environ.get("VLLM_GEMMA4_SM90_FA3", "1") != "0"
+        )
+        self._sm90_fa3_fwd = _get_fa3_fwd() if is_sm90_cuda else None
+        self._pop_pending_contig_qkv = None
+        if is_sm90_cuda:
+            try:
+                from vllm._gemma4_26b_qkv_sm90 import pop_pending_contig_qkv
+                self._pop_pending_contig_qkv = pop_pending_contig_qkv
+            except Exception:
+                self._pop_pending_contig_qkv = None
+        self._sm90_fa3_fast_layer = (
+            self._sm90_fa3_fwd is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and not self.use_td
+            and self._is_kv_quant_none
+            and not self._is_encoder
+            and self.head_size <= 256
+            and self.alibi_slopes is None
+            and not self.use_alibi_sqrt
+            and self.sinks is None
+            and self.chunk_lookback < 0
+            and self._win_right in (-1, 0)
+        )
+        if self._sm90_fa3_fast_layer:
+            logger.info_once(
+                "Triton attention: SM90 Hopper FA3 direct dispatch enabled (head_size=%d, window=%s).",
+                self.head_size,
+                self.sliding_window,
+            )
+        self._sm90_sliding_decode_fn = None
+        self._sm90_sliding_splitk_fn = None
+        self._sm90_sliding_32w_min_bs = 12
+        self._sm90_sliding_splitk_max_bs = 11
+        if (
+            self._sm90_fa3_fast_layer
+            and self.head_size == 256
+            and self.num_heads == 16
+            and self.num_kv_heads == 8
+            and 0 <= self._win_left <= 1024
+            and self.logits_soft_cap <= 0
+            and os.environ.get("VLLM_GEMMA4_SM90_SLIDING_32W", "1") != "0"
+        ):
+            from vllm._gemma4_sliding_decode_sm90 import (
+                _get_mod,
+                sliding_decode_hd256_gqa2_32w,
+                sliding_decode_hd256_gqa2_splitk,
+            )
+            _get_mod()
+            self._sm90_sliding_decode_fn = sliding_decode_hd256_gqa2_32w
+            self._sm90_sliding_splitk_fn = sliding_decode_hd256_gqa2_splitk
+            self._sm90_sliding_32w_min_bs = int(
+                os.environ.get("VLLM_GEMMA4_SM90_SLIDING_32W_MIN_BS", "9")
+            )
+            self._sm90_sliding_splitk_max_bs = int(
+                os.environ.get("VLLM_GEMMA4_SM90_SLIDING_SPLITK_MAX_BS", "8")
+            )
+            logger.info_once(
+                "Triton attention: SM90a zero-spill PDL sliding decode enabled (hd=256, GQA=2, splitk<=%d, 32w>=%d).",
+                self._sm90_sliding_splitk_max_bs,
+                self._sm90_sliding_32w_min_bs,
+            )
+
+    def _get_kv_views(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        kv_ptr = kv_cache.data_ptr()
+        if (
+            kv_cache is self._cached_kv_obj
+            and kv_ptr == self._cached_kv_ptr
+            and kv_cache.shape == self._cached_kv_shape
+        ):
+            return self._cached_kv_k, self._cached_kv_v
+        kv_key = (
+            kv_ptr,
+            kv_cache.shape,
+            kv_cache.stride(),
+            kv_cache.dtype,
+        )
+        if self._cached_kv_key == kv_key:
+            self._cached_kv_obj = kv_cache
+            self._cached_kv_ptr = kv_ptr
+            self._cached_kv_shape = kv_key[1]
+            return self._cached_kv_k, self._cached_kv_v
+        kv_t = kv_cache.transpose(1, 2)
+        key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
+        self._cached_kv_obj = kv_cache
+        self._cached_kv_ptr = kv_ptr
+        self._cached_kv_shape = kv_key[1]
+        self._cached_kv_key = kv_key
+        self._cached_kv_views = (kv_key, key_cache, value_cache)
+        self._cached_kv_k = key_cache
+        self._cached_kv_v = value_cache
+        return key_cache, value_cache
+
+    def _try_sm80_fa2_direct(
+        self,
+        q_in: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        out_in: torch.Tensor,
+        cu_q: torch.Tensor,
+        seq_lens: torch.Tensor,
+        bt: torch.Tensor,
+        max_query_len: int,
+        max_seq_len: int,
+    ) -> bool:
+        """Invoke cached _vllm_fa2_C.varlen_fwd directly when standard preconditions hold."""
+        fa2_fwd = self._sm80_fa2_fwd
+        num_seqs = seq_lens.shape[0]
+        if (
+            fa2_fwd is None
+            or num_seqs <= 0
+            or q_in.shape[0] <= 0
+            or max_seq_len <= 0
+            or not q_in.is_cuda
+            or q_in.shape != out_in.shape
+            or q_in.dtype is not torch.bfloat16
+            or out_in.dtype is not torch.bfloat16
+            or key_cache.dtype is not torch.bfloat16
+            or value_cache.dtype is not torch.bfloat16
+            or q_in.dim() != 3
+            or q_in.stride(-1) != 1
+            or out_in.stride(-1) != 1
+            or key_cache.stride(-1) != 1
+            or value_cache.stride(-1) != 1
+            or (key_cache.shape[1] & 15) != 0
+            or cu_q.dim() != 1
+            or seq_lens.dim() != 1
+            or bt.dim() != 2
+            or cu_q.shape[0] != num_seqs + 1
+            or bt.shape[0] < num_seqs
+            or cu_q.dtype is not torch.int32
+            or seq_lens.dtype is not torch.int32
+            or bt.dtype is not torch.int32
+            or not cu_q.is_contiguous()
+            or not seq_lens.is_contiguous()
+            or not bt.is_contiguous()
+        ):
+            return False
+        fa2_fwd(
+            q_in,
+            key_cache,
+            value_cache,
+            out_in,
+            cu_q,
+            cu_q,
+            seq_lens,
+            None,
+            bt,
+            None,
+            max_query_len,
+            max_seq_len,
+            0.0,
+            self.scale,
+            False,
+            True,
+            self.sliding_window[0],
+            self.sliding_window[1],
+            0.0,
+            False,
+            0,
+            None,
+        )
+        return True
 
     def forward(
         self,
@@ -630,7 +1047,7 @@ class TritonAttentionImpl(AttentionImpl):
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         # Handle encoder attention differently - no KV cache needed
-        if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+        if self._is_encoder:
             # For encoder attention,
             # we use direct Q, K, V tensors without caching
             return self._forward_encoder_attention(
@@ -642,6 +1059,11 @@ class TritonAttentionImpl(AttentionImpl):
                 layer,
             )
 
+        q_in = query if query.shape[0] == num_actual_tokens else query[:num_actual_tokens]
+        out_in = (
+            output if output.shape[0] == num_actual_tokens else output[:num_actual_tokens]
+        )
+
         # KV cache arrives in logical (B, H, N, 2*hs) order.
         # Per-token-head quantized KV cache: handled by the core unified
         # kernel, which dequantizes per-(token, head) inline via constexpr
@@ -651,19 +1073,421 @@ class TritonAttentionImpl(AttentionImpl):
             k_scale_cache = self._k_scale_cache
             v_scale_cache = self._v_scale_cache
             q_descale = k_descale = v_descale = None
-        # FP8 per-tensor / auto path (original flow).
         else:
-            kv_cache = kv_cache.transpose(1, 2)
-            hs = self.head_size
-            key_cache, value_cache = kv_cache.split(hs, dim=-1)
+            if self._use_kv_views_cache:
+                key_cache, value_cache = self._get_kv_views(kv_cache)
+            else:
+                kv_t = kv_cache.transpose(1, 2)
+                key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
+                if (
+                    is_quantized_kv_cache(self.kv_cache_dtype)
+                    and key_cache.dtype != self.fp8_dtype
+                ):
+                    key_cache = key_cache.view(self.fp8_dtype)
+                    value_cache = value_cache.view(self.fp8_dtype)
+                if self._set_kv_ptr_range:
+                    set_triton_ptr_range(kv_t, key_cache, value_cache)
+
             if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and key_cache.dtype != self.fp8_dtype
+                self._sm90_fa3_fast_layer
+                and output_scale is None
+                and attn_metadata.mm_prefix_range_tensor is None
+                and attn_metadata.rswa_prefix_lens is None
+                and attn_metadata.causal is True
+                and q_in.shape[0] > 0
+                and attn_metadata.max_seq_len > 0
+                and attn_metadata.seq_lens.shape[0] > 0
+                and q_in.dtype in (torch.bfloat16, torch.float16)
+                and key_cache.dtype == q_in.dtype
+                and q_in.stride(-1) == 1
+                and out_in.stride(-1) == 1
+                and key_cache.stride(-1) == 1
+                and value_cache.stride(-1) == 1
+                and (key_cache.shape[1] & 15) == 0
+                and (
+                    attn_metadata.max_query_len > 1
+                    or attn_metadata.seq_lens.shape[0] >= 4
+                    or (
+                        self._sm90_sliding_splitk_fn is not None
+                        and attn_metadata.seq_lens.shape[0] <= self._sm90_sliding_splitk_max_bs
+                    )
+                )
             ):
-                key_cache = key_cache.view(self.fp8_dtype)
-                value_cache = value_cache.view(self.fp8_dtype)
-            if self._set_kv_ptr_range:
-                set_triton_ptr_range(kv_cache, key_cache, value_cache)
+                max_query_len = attn_metadata.max_query_len
+                if (
+                    max_query_len == 1
+                    and self._sm90_sliding_decode_fn is not None
+                    and q_in.dtype is torch.bfloat16
+                    and key_cache.stride() == value_cache.stride()
+                    and (key_cache.shape[1] & (key_cache.shape[1] - 1)) == 0
+                    and attn_metadata.block_table.dtype is torch.int32
+                    and attn_metadata.seq_lens.dtype is torch.int32
+                    and attn_metadata.block_table.is_contiguous()
+                    and attn_metadata.seq_lens.is_contiguous()
+                ):
+                    bs_cur = attn_metadata.seq_lens.shape[0]
+                    if bs_cur >= self._sm90_sliding_32w_min_bs:
+                        self._sm90_sliding_decode_fn(
+                            q_in,
+                            key_cache,
+                            value_cache,
+                            attn_metadata.block_table,
+                            attn_metadata.seq_lens,
+                            out_in,
+                            self._win_left,
+                            self.scale,
+                        )
+                        return output
+                    if (
+                        self._sm90_sliding_splitk_fn is not None
+                        and 1 <= bs_cur <= self._sm90_sliding_splitk_max_bs
+                    ):
+                        self._sm90_sliding_splitk_fn(
+                            q_in,
+                            key_cache,
+                            value_cache,
+                            attn_metadata.block_table,
+                            attn_metadata.seq_lens,
+                            out_in,
+                            self._win_left,
+                            self.scale,
+                        )
+                        return output
+                if max_query_len == 1 and 0 <= self._win_left <= 1024:
+                    num_splits = 1
+                    pack_gqa = True
+                else:
+                    num_splits = 0
+                    pack_gqa = None
+                contig_qkv = (
+                    self._pop_pending_contig_qkv(kv_cache.data_ptr(), q_in.data_ptr())
+                    if (
+                        attn_metadata.sliding_tail_contig_num_reqs > 0
+                        and self._pop_pending_contig_qkv is not None
+                    )
+                    else None
+                )
+                if contig_qkv is not None:
+                    q_w = self.num_heads * self.head_size
+                    kv_w = self.num_kv_heads * self.head_size
+                    c_slice = contig_qkv if contig_qkv.shape[0] == num_actual_tokens else contig_qkv[:num_actual_tokens]
+                    q_fa3 = c_slice[:, :q_w].view(num_actual_tokens, self.num_heads, self.head_size)
+                    k_fa3 = c_slice[:, q_w : q_w + kv_w].view(num_actual_tokens, self.num_kv_heads, self.head_size)
+                    v_fa3 = c_slice[:, q_w + kv_w : q_w + 2 * kv_w].view(num_actual_tokens, self.num_kv_heads, self.head_size)
+                    n_dec = (
+                        attn_metadata.num_decode_reqs
+                        if attn_metadata.sliding_tail_contig_mixed
+                        else 0
+                    )
+                    if n_dec > 0 and attn_metadata.cu_seqlens_q_prefill is not None:
+                        dec_fn = None
+                        if (
+                            q_in.dtype is torch.bfloat16
+                            and key_cache.stride() == value_cache.stride()
+                            and (key_cache.shape[1] & (key_cache.shape[1] - 1)) == 0
+                            and attn_metadata.block_table.dtype is torch.int32
+                            and attn_metadata.seq_lens.dtype is torch.int32
+                            and attn_metadata.block_table.is_contiguous()
+                            and attn_metadata.seq_lens.is_contiguous()
+                        ):
+                            if (
+                                self._sm90_sliding_decode_fn is not None
+                                and n_dec >= self._sm90_sliding_32w_min_bs
+                            ):
+                                dec_fn = self._sm90_sliding_decode_fn
+                            elif (
+                                self._sm90_sliding_splitk_fn is not None
+                                and 1 <= n_dec <= self._sm90_sliding_splitk_max_bs
+                            ):
+                                dec_fn = self._sm90_sliding_splitk_fn
+                        cu_pf = attn_metadata.cu_seqlens_q_prefill
+                        seq_pf = attn_metadata.seq_lens[n_dec:]
+                        if dec_fn is not None and not torch.cuda.is_current_stream_capturing():
+                            aux_s, ev_in, ev_out = _get_mixed_tail_aux(q_in.device)
+                            main_s = torch.cuda.current_stream(q_in.device)
+                            ev_in.record(main_s)
+                            aux_s.wait_event(ev_in)
+                            with torch.cuda.stream(aux_s):
+                                dec_fn(
+                                    q_fa3[:n_dec],
+                                    key_cache,
+                                    value_cache,
+                                    attn_metadata.block_table[:n_dec],
+                                    attn_metadata.seq_lens[:n_dec],
+                                    out_in[:n_dec],
+                                    self._win_left,
+                                    self.scale,
+                                )
+                                ev_out.record(aux_s)
+                            self._sm90_fa3_fwd(
+                                q_fa3[n_dec:],
+                                k_fa3[n_dec:],
+                                v_fa3[n_dec:],
+                                None,
+                                None,
+                                None,
+                                out_in[n_dec:],
+                                cu_pf,
+                                cu_pf,
+                                None,
+                                None,
+                                seq_pf,
+                                max_query_len,
+                                max_query_len,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                self.scale,
+                                True,
+                                self._win_left,
+                                self._win_right,
+                                self.logits_soft_cap,
+                                True,
+                                None,
+                                0,
+                                None,
+                                0,
+                                None,
+                                1,
+                                0,
+                                None,
+                            )
+                            main_s.wait_event(ev_out)
+                            return output
+                        # Safe fallback if custom sliding decode is disabled or capturing.
+                        if dec_fn is not None:
+                            dec_fn(
+                                q_fa3[:n_dec],
+                                key_cache,
+                                value_cache,
+                                attn_metadata.block_table[:n_dec],
+                                attn_metadata.seq_lens[:n_dec],
+                                out_in[:n_dec],
+                                self._win_left,
+                                self.scale,
+                            )
+                        else:
+                            dec_splits = 1 if 0 <= self._win_left <= 1024 else 0
+                            dec_pack = True if 0 <= self._win_left <= 1024 else None
+                            self._sm90_fa3_fwd(
+                                q_fa3[:n_dec],
+                                key_cache,
+                                value_cache,
+                                None,
+                                None,
+                                None,
+                                out_in[:n_dec],
+                                attn_metadata.query_start_loc[: n_dec + 1],
+                                None,
+                                None,
+                                None,
+                                attn_metadata.seq_lens[:n_dec],
+                                1,
+                                attn_metadata.max_seq_len,
+                                attn_metadata.block_table[:n_dec],
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                self.scale,
+                                True,
+                                self._win_left,
+                                self._win_right,
+                                self.logits_soft_cap,
+                                True,
+                                None,
+                                dec_splits,
+                                dec_pack,
+                                0,
+                                None,
+                                1,
+                                0,
+                                None,
+                            )
+                        self._sm90_fa3_fwd(
+                            q_fa3[n_dec:],
+                            k_fa3[n_dec:],
+                            v_fa3[n_dec:],
+                            None,
+                            None,
+                            None,
+                            out_in[n_dec:],
+                            cu_pf,
+                            cu_pf,
+                            None,
+                            None,
+                            seq_pf,
+                            max_query_len,
+                            max_query_len,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            self.scale,
+                            True,
+                            self._win_left,
+                            self._win_right,
+                            self.logits_soft_cap,
+                            True,
+                            None,
+                            0,
+                            None,
+                            0,
+                            None,
+                            1,
+                            0,
+                            None,
+                        )
+                        return output
+                    cu_k_fa3 = attn_metadata.query_start_loc
+                    pt_fa3 = None
+                else:
+                    q_fa3 = q_in
+                    k_fa3 = key_cache
+                    v_fa3 = value_cache
+                    cu_k_fa3 = None
+                    pt_fa3 = attn_metadata.block_table
+                self._sm90_fa3_fwd(
+                    q_fa3,
+                    k_fa3,
+                    v_fa3,
+                    None,
+                    None,
+                    None,
+                    out_in,
+                    attn_metadata.query_start_loc,
+                    cu_k_fa3,
+                    None,
+                    None,
+                    attn_metadata.seq_lens,
+                    max_query_len,
+                    attn_metadata.max_seq_len,
+                    pt_fa3,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    self.scale,
+                    True,
+                    self._win_left,
+                    self._win_right,
+                    self.logits_soft_cap,
+                    True,
+                    None,
+                    num_splits,
+                    pack_gqa,
+                    0,
+                    None,
+                    1,
+                    0,
+                    None,
+                )
+                return output
+
+            if (
+                self._sm80_fast_layer
+                and output_scale is None
+                and attn_metadata.mm_prefix_range_tensor is None
+                and attn_metadata.rswa_prefix_lens is None
+                and attn_metadata.causal is True
+            ):
+                dispatch_fn = self._sm80_dispatch_fn
+                if dispatch_fn is None:
+                    ext = _get_sm80_ext_fast()
+                    dispatch_fn = ext.dispatch_sm80_fast_attn
+                    self._sm80_dispatch_fn = dispatch_fn
+                    if self._sm80_kv_update_fn is None:
+                        self._sm80_kv_update_fn = ext.launch_reshape_and_cache_bf16
+                    self._sm80_fa2_fwd = _get_fa2_varlen_fwd()
+                num_decode_reqs = attn_metadata.num_decode_reqs
+                max_query_len = attn_metadata.max_query_len
+                rc = dispatch_fn(
+                    out_in,
+                    q_in,
+                    key_cache,
+                    value_cache,
+                    attn_metadata.query_start_loc,
+                    max_query_len,
+                    attn_metadata.seq_lens,
+                    self.scale,
+                    self._win_left,
+                    self._win_right,
+                    attn_metadata.block_table,
+                    attn_metadata.softmax_segm_output,
+                    attn_metadata.softmax_segm_max,
+                    attn_metadata.softmax_segm_expsum,
+                    num_decode_reqs,
+                    attn_metadata.cu_seqlens_q_prefill,
+                    self._keqv_inv_k_norm,
+                )
+                if rc == 1:
+                    return output
+                if rc != 0:
+                    if rc == 2:
+                        num_seqs = attn_metadata.seq_lens.shape[0]
+                        cu_pref = attn_metadata.cu_seqlens_q_prefill
+                        if cu_pref is not None and self._try_sm80_fa2_direct(
+                            q_in[num_decode_reqs:],
+                            key_cache,
+                            value_cache,
+                            out_in[num_decode_reqs:],
+                            cu_pref,
+                            attn_metadata.seq_lens[num_decode_reqs:num_seqs],
+                            attn_metadata.block_table[num_decode_reqs:num_seqs],
+                            max_query_len,
+                            attn_metadata.max_seq_len,
+                        ):
+                            return output
+                    elif rc == 3 and self._try_sm80_fa2_direct(
+                        q_in,
+                        key_cache,
+                        value_cache,
+                        out_in,
+                        attn_metadata.query_start_loc,
+                        attn_metadata.seq_lens,
+                        attn_metadata.block_table,
+                        max_query_len,
+                        attn_metadata.max_seq_len,
+                    ):
+                        return output
+                    _run_sm80_fa2_tail(
+                        rc,
+                        q_in,
+                        key_cache,
+                        value_cache,
+                        out_in,
+                        attn_metadata.query_start_loc,
+                        max_query_len,
+                        attn_metadata.seq_lens,
+                        attn_metadata.max_seq_len,
+                        self.scale,
+                        self.sliding_window,
+                        attn_metadata.block_table,
+                        num_decode_reqs,
+                        attn_metadata.cu_seqlens_q_prefill,
+                        fa2_fwd=self._sm80_fa2_fwd,
+                    )
+                    return output
+
             descale_shape = (
                 attn_metadata.query_start_loc.shape[0] - 1,
                 key_cache.shape[2],
@@ -696,10 +1520,10 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
         unified_attention(
-            q=query[:num_actual_tokens],
+            q=q_in,
             k=key_cache,
             v=value_cache,
-            out=output[:num_actual_tokens],
+            out=out_in,
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
             seqused_k=seqused_k,
@@ -732,6 +1556,9 @@ class TritonAttentionImpl(AttentionImpl):
             mm_prefix_clamp_sliding_window=getattr(
                 layer, "mm_prefix_clamp_sliding_window", False
             ),
+            segment_sliding_window=attn_metadata.segment_sliding_window,
+            num_decode_reqs=attn_metadata.num_decode_reqs,
+            cu_seqlens_q_prefill=attn_metadata.cu_seqlens_q_prefill,
         )
 
         return output
@@ -826,12 +1653,24 @@ class TritonAttentionImpl(AttentionImpl):
             return
         # For decoder and cross-attention, use KV cache as before.
         # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-        if self._set_kv_ptr_range:
-            set_triton_ptr_range(kv_cache, key_cache, value_cache)
+        if not self._set_kv_ptr_range and self._is_kv_quant_none:
+            key_cache, value_cache = self._get_kv_views(kv_cache)
+            if self._sm80_use_kv_update:
+                kv_fn = self._sm80_kv_update_fn
+                if kv_fn is None:
+                    kv_fn = _get_sm80_ext_fast().launch_reshape_and_cache_bf16
+                    self._sm80_kv_update_fn = kv_fn
+                if kv_fn(key, value, key_cache, value_cache, slot_mapping):
+                    return
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
+            if is_quantized_kv_cache(self.kv_cache_dtype):
+                key_cache = key_cache.view(self.fp8_dtype)
+                value_cache = value_cache.view(self.fp8_dtype)
+            if self._set_kv_ptr_range:
+                set_triton_ptr_range(kv_cache, key_cache, value_cache)
         triton_reshape_and_cache_flash(
             key,
             value,

@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
@@ -83,6 +84,11 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self.needs_pre_top_k_proc = np.zeros(max_num_reqs, dtype=bool)
+        self._is_sm80_cuda = (
+            current_platform.is_cuda()
+            and current_platform.has_device_capability(80)
+        )
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -94,13 +100,14 @@ class Sampler:
         )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
-        needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        needs_processing |= self.thinking_budget_state.add_request(
+        needs_sampling = self.sampling_states.add_request(req_idx, sampling_params)
+        needs_pre_proc = self.thinking_budget_state.add_request(
             req_idx, sampling_params
         )
         for processor in self.logits_processors:
-            needs_processing |= processor.add_request(req_idx, sampling_params)
-        self.needs_logits_processing[req_idx] = needs_processing
+            needs_pre_proc |= processor.add_request(req_idx, sampling_params)
+        self.needs_pre_top_k_proc[req_idx] = needs_pre_proc
+        self.needs_logits_processing[req_idx] = needs_sampling or needs_pre_proc
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -135,15 +142,44 @@ class Sampler:
         idx_mapping_np = input_batch.idx_mapping_np
         cu_num_logits_np = input_batch.cu_num_logits_np
         expanded_local_pos = input_batch.expanded_local_pos
-        pos = input_batch.positions[input_batch.logits_indices]
-        input_ids = input_batch.input_ids[input_batch.logits_indices]
-        seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+        num_reqs = input_batch.num_reqs
+        is_decode_single_logit = (
+            not input_batch.has_prefill
+            and input_batch.num_draft_tokens == 0
+            and input_batch.num_tokens == num_reqs
+            and cu_num_logits_np[-1] == num_reqs
+        )
+        sample_pos_pre = getattr(input_batch, "sample_positions", None)
+        if is_decode_single_logit:
+            pos = input_batch.positions[:num_reqs]
+            input_ids = input_batch.input_ids[:num_reqs]
+        else:
+            pos = (
+                sample_pos_pre
+                if sample_pos_pre is not None
+                else input_batch.positions[input_batch.logits_indices]
+            )
+            input_ids = None
+        seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound_np
 
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.compute_nans else None
 
-        logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
+        if (
+            not self.sampling_states._has_any_logprobs
+            and not self.logprob_token_ids_state._has_any_token_ids
+        ):
+            logprobs_dims = None
+        elif (
+            idx_mapping_np.size > 0
+            and not self.get_sm80_plan(
+                idx_mapping_np, input_batch.idx_mapping_bytes
+            )[3]
+        ):
+            logprobs_dims = None
+        else:
+            logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
         sampled, processed_logits = self.sample(
             logits,
@@ -155,6 +191,10 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             return_logprobs=logprobs_dims is not None,
+            expanded_idx_mapping_i32=input_batch.expanded_idx_mapping_i32,
+            idx_mapping_bytes=input_batch.idx_mapping_bytes,
+            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+            input_batch=input_batch,
         )
 
         if self.trace_replay_state is not None:
@@ -184,13 +224,37 @@ class Sampler:
         # 1 sampled token per request, except chunked-prefill requests
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
+        all_sampled_one = is_decode_single_logit or (
+            getattr(self, "_warmed_num_sampled_kernel", False)
+            and input_batch.num_draft_tokens == 0
+            and self.num_speculative_tokens == 1
+            and input_batch.num_admitted_draft_tokens is None
+            and input_batch.pcp is None
+            and cu_num_logits_np[-1] == num_reqs
+            and seq_lens_upper_bound_np is not None
+            and input_batch.prefill_len_np is not None
+            and bool(np.all(seq_lens_upper_bound_np[:num_reqs] >= input_batch.prefill_len_np))
         )
+        if all_sampled_one:
+            device = input_batch.seq_lens.device
+            ones = getattr(self, "_decode_ones", None)
+            if ones is None or ones.device != device or ones.shape[0] < num_reqs:
+                cap = max(self.sampling_states.max_num_reqs, num_reqs)
+                ones = torch.ones(cap, dtype=torch.int32, device=device)
+                zeros = torch.zeros(cap, dtype=torch.int32, device=device)
+                self._decode_ones = ones
+                self._decode_zeros = zeros
+            num_sampled = self._decode_ones[:num_reqs]
+            num_rejected = self._decode_zeros[:num_reqs]
+        else:
+            self._warmed_num_sampled_kernel = True
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                input_batch.seq_lens.new_ones(input_batch.num_reqs),
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.req_states.prefill_len.gpu,
+            )
 
         sampling_mask_tensors = None
         if self.return_sampling_mask:
@@ -214,6 +278,7 @@ class Sampler:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
+            num_sampled_all_ones=all_sampled_one,
         )
         return sampler_output
 
@@ -235,23 +300,24 @@ class Sampler:
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
 
-        ctx = LogitsContext(
-            expanded_idx_mapping=expanded_idx_mapping,
-            idx_mapping=idx_mapping,
-            idx_mapping_np=idx_mapping_np,
-            expanded_local_pos=expanded_local_pos,
-            input_ids=input_ids,
-            pos=pos,
-            seq_lens_upper_bound_np=seq_lens_upper_bound_np,
-        )
+        if np.any(self.needs_pre_top_k_proc[idx_mapping_np]):
+            ctx = LogitsContext(
+                expanded_idx_mapping=expanded_idx_mapping,
+                idx_mapping=idx_mapping,
+                idx_mapping_np=idx_mapping_np,
+                expanded_local_pos=expanded_local_pos,
+                input_ids=input_ids,
+                pos=pos,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+            )
 
-        # Apply logits processors (native + any custom).
-        for processor in self.logits_processors:
-            logits = processor.apply(logits, ctx)
+            # Apply logits processors (native + any custom).
+            for processor in self.logits_processors:
+                logits = processor.apply(logits, ctx)
 
-        # Forcing runs last so no stage can overwrite the forced end marker
-        # or weaken it by scaling.
-        self.thinking_budget_state.apply(logits, ctx)
+            # Forcing runs last so no stage can overwrite the forced end marker
+            # or weaken it by scaling.
+            self.thinking_budget_state.apply(logits, ctx)
 
         # Apply temperature in place.
         self.sampling_states.apply_temperature(
@@ -269,6 +335,53 @@ class Sampler:
             logits, expanded_idx_mapping, idx_mapping_np
         )
 
+    def get_sm80_plan(
+        self,
+        idx_mapping_np: np.ndarray,
+        idx_mapping_bytes: bytes | None = None,
+    ) -> tuple[int, int, bool, bool]:
+        cur_epoch = self.sampling_states.epoch
+        cached_epoch = getattr(self, "_sm80_plan_epoch", -1)
+        cached_idx_bytes = getattr(self, "_sm80_plan_idx_bytes", None)
+        idx_bytes = (
+            idx_mapping_bytes
+            if idx_mapping_bytes is not None
+            else idx_mapping_np.tobytes()
+        )
+        if cached_epoch == cur_epoch and cached_idx_bytes == idx_bytes:
+            return self._sm80_plan_val
+        mode = 0
+        max_k = 0
+        do_top_p = False
+        if not np.any(self.needs_pre_top_k_proc[idx_mapping_np]) and np.all(
+            self.sampling_states.min_p.np[idx_mapping_np] == 0.0
+        ):
+            temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+            if np.all(temp_np == 0.0):
+                mode = 1
+            elif np.all(temp_np > 0.0):
+                max_k = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
+                if 1 <= max_k <= 256:
+                    mode = 2
+                    do_top_p = bool(
+                        np.any(self.sampling_states.top_p.np[idx_mapping_np] < 1.0)
+                    )
+        has_lp = (
+            self.sampling_states._has_any_logprobs
+            and bool(
+                np.any(
+                    self.sampling_states.num_logprobs[idx_mapping_np] != NO_LOGPROBS
+                )
+            )
+        ) or (
+            self.logprob_token_ids_state._has_any_token_ids
+            and self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np) > 0
+        )
+        self._sm80_plan_epoch = cur_epoch
+        self._sm80_plan_idx_bytes = idx_bytes
+        self._sm80_plan_val = (mode, max_k, do_top_p, has_lp)
+        return self._sm80_plan_val
+
     def sample(
         self,
         logits: torch.Tensor,
@@ -276,11 +389,67 @@ class Sampler:
         idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
         pos: torch.Tensor,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         expanded_local_pos: torch.Tensor,
-        seq_lens_upper_bound_np: np.ndarray,
+        seq_lens_upper_bound_np: np.ndarray | None,
         return_logprobs: bool = False,
+        expanded_idx_mapping_i32: torch.Tensor | None = None,
+        idx_mapping_bytes: bytes | None = None,
+        seq_lens_cpu_upper_bound: torch.Tensor | None = None,
+        input_batch: InputBatch | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._is_sm80_cuda
+            and logits.is_cuda
+            and logits.ndim == 2
+            and logits.stride(1) == 1
+            and logits.shape[-1] <= 262144
+            and logits.dtype in (torch.bfloat16, torch.float32)
+            and pos.ndim == 1
+            and pos.dtype == torch.int64
+            and not self.return_sampling_mask
+            and not self.use_fp64_gumbel
+            and not envs.VLLM_BATCH_INVARIANT
+            and not (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+            and idx_mapping_np.size > 0
+        ):
+            mode, max_k, do_top_p, _ = self.get_sm80_plan(
+                idx_mapping_np, idx_mapping_bytes
+            )
+
+            if mode == 1 or mode == 2:
+                ext = getattr(self, "_v1_sampler_ext", False)
+                if ext is False:
+                    from vllm.v1.worker.gpu._v1_sampler_ops import get_sampler_ext
+
+                    ext = get_sampler_ext()
+                    self._v1_sampler_ext = ext
+                if ext is not None:
+                    if mode == 1:
+                        return ext.fast_greedy_argmax(logits, None), logits
+                    sampled = ext.fast_topk_topp_gumbel_sample(
+                        logits,
+                        expanded_idx_mapping_i32
+                        if expanded_idx_mapping_i32 is not None
+                        else expanded_idx_mapping,
+                        self.sampling_states.temperature.gpu,
+                        self.sampling_states.top_k.gpu,
+                        self.sampling_states.top_p.gpu if do_top_p else None,
+                        self.sampling_states.seeds.gpu,
+                        pos,
+                        max_k,
+                        0,
+                        None,
+                    )
+                    return sampled, logits
+
+        if seq_lens_upper_bound_np is None:
+            assert seq_lens_cpu_upper_bound is not None
+            seq_lens_upper_bound_np = seq_lens_cpu_upper_bound.numpy()
+        if input_ids is None:
+            assert input_batch is not None
+            input_ids = input_batch.input_ids[input_batch.logits_indices]
+
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
