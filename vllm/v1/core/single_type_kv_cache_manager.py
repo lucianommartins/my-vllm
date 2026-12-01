@@ -951,6 +951,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # multi-module MTP store-side lag can still reconstruct the window from
         # cached blocks.
         self.extra_retained_tokens = kv_cache_spec.extra_retained_tokens
+        # Set transiently by KVCacheManager.allocate_slots when the attention
+        # backend is guaranteed to execute contiguous tail-only KV prefill
+        # (sliding_tail_contig, page_table=None) for a fresh uncached request.
+        self._tail_only_alloc_once = False
 
     @classmethod
     def _contiguous_blocks_for_hit(
@@ -1182,6 +1186,79 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             num_computed_tokens - self.sliding_window + 1 - self.extra_retained_tokens,
         )
 
+    def _tail_only_skip_blocks(self, num_tokens: int) -> int:
+        keep = self.sliding_window + self.extra_retained_tokens
+        return max(0, num_tokens - keep) // self.block_size
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if (
+            self._tail_only_alloc_once
+            and not self.enable_caching
+            and not new_computed_blocks
+            and total_computed_tokens == 0
+            and num_local_computed_tokens == 0
+            and request_id not in self.num_cached_block
+            and len(self.req_to_blocks.get(request_id, ())) == 0
+        ):
+            num_required_blocks = cdiv(num_tokens, self.block_size)
+            skip_blocks = self._tail_only_skip_blocks(num_tokens)
+            return max(num_required_blocks - skip_blocks, 0)
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
+    def allocate_new_blocks(
+        self,
+        request_id: str,
+        num_tokens: int,
+        *args,
+        **kwargs,
+    ) -> list[KVCacheBlock]:
+        if (
+            self._tail_only_alloc_once
+            and not self.enable_caching
+            and request_id not in self._partial_hit_reqs
+            and len(self.req_to_blocks[request_id]) == 0
+        ):
+            skip_blocks = self._tail_only_skip_blocks(num_tokens)
+            if skip_blocks > 0:
+                req_blocks = self.req_to_blocks[request_id]
+                num_required_blocks = cdiv(num_tokens, self.block_size)
+                real_count = max(num_required_blocks - skip_blocks, 0)
+                null_prefix = [self._null_block] * skip_blocks
+                real_blocks = (
+                    self.block_pool.get_new_blocks(real_count)
+                    if real_count > 0
+                    else []
+                )
+                req_blocks.extend(null_prefix)
+                req_blocks.extend(real_blocks)
+                if self._record_new_block_ids and real_blocks:
+                    self.new_block_ids.extend(b.block_id for b in real_blocks)
+                return null_prefix + real_blocks
+        return super().allocate_new_blocks(
+            request_id,
+            num_tokens,
+            *args,
+            **kwargs,
+        )
 
 class CircularBufferManager(FullAttentionManager):
     """Claims the ring's single block per request; prefix caching disabled."""

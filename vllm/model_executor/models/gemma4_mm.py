@@ -1289,7 +1289,11 @@ class Gemma4ForConditionalGeneration(
             return 1
         # Half of currently-free, capped at 10% of total so we leave room
         # for the rest of profile_run / the subsequent encoder + pooler.
+        import os
+        cap_mib = int(os.environ.get("VLLM_GEMMA4_VISION_CHUNK_BUDGET_MIB", "256"))
         budget = min(free_bytes // 2, total_bytes // 10)
+        if cap_mib > 0:
+            budget = min(budget, cap_mib << 20)
         if budget <= 0:
             return 1
         # F.one_hot allocates (chunk, patches, 2, pos_emb_size) int64
@@ -1380,7 +1384,11 @@ class Gemma4ForConditionalGeneration(
         # Encode each resolution bucket in memory-safe chunks. Re-read
         # free memory per bucket because the previous bucket's encoder
         # pass has already allocated activations we should account for.
-        last_hidden_states_map: dict[int, torch.Tensor] = {}
+        # Pool per image immediately inside each chunk so unpooled encoder
+        # hidden states are freed before the next chunk (bit-exact output).
+        all_valid_states: list[torch.Tensor] = [None] * total_images  # type: ignore[list-item]
+        valid_lens = [0] * total_images
+
         for patches, items in buckets.items():
             if self._enable_mm_lora:
                 max_batch_size = len(items)
@@ -1418,39 +1426,31 @@ class Gemma4ForConditionalGeneration(
                         pixel_position_ids=pp_tensor,
                     )
                 hidden_states = encoder_outputs.last_hidden_state
+                del pv_tensor, pp_tensor, pad_tensor, inputs_embeds, encoder_outputs
 
                 for i, (orig_idx, _, _) in enumerate(chunk_items):
-                    last_hidden_states_map[orig_idx] = hidden_states[i]
+                    chunk_hidden = hidden_states[i]
+                    output_length = chunk_hidden.shape[0] // pooling_k2
 
-        # Pool per image to strip padding and reduce spatial resolution.
-        all_valid_states: list[torch.Tensor] = [None] * total_images  # type: ignore[list-item]
-        valid_lens = [0] * total_images
+                    single_hidden = chunk_hidden.unsqueeze(0)
+                    single_pos_ids = pool_position_ids[orig_idx].unsqueeze(0)
+                    padding_positions = (single_pos_ids == -1).all(dim=-1)
 
-        for orig_idx in range(total_images):
-            chunk_hidden = last_hidden_states_map[orig_idx]
-            output_length = chunk_hidden.shape[0] // pooling_k2
+                    with gpu_sync_allowed():
+                        pooled_states, valid_mask = vt.pooler(
+                            hidden_states=single_hidden,
+                            pixel_position_ids=single_pos_ids,
+                            padding_positions=padding_positions,
+                            output_length=output_length,
+                        )
+                        valid_states = pooled_states[valid_mask]
 
-            single_hidden = chunk_hidden.unsqueeze(0)
-            single_pos_ids = pool_position_ids[orig_idx].unsqueeze(0)
-            padding_positions = (single_pos_ids == -1).all(dim=-1)
+                    if getattr(vt.config, "standardize", False):
+                        valid_states = (valid_states - vt.std_bias) * vt.std_scale
 
-            # The pooler goes through HuggingFace's mask builder, which probes
-            # `padding_mask.all()`, and the mask indexing below needs the
-            # selected count on the host.
-            with gpu_sync_allowed():
-                pooled_states, valid_mask = vt.pooler(
-                    hidden_states=single_hidden,
-                    pixel_position_ids=single_pos_ids,
-                    padding_positions=padding_positions,
-                    output_length=output_length,
-                )
-                valid_states = pooled_states[valid_mask]
-
-            if getattr(vt.config, "standardize", False):
-                valid_states = (valid_states - vt.std_bias) * vt.std_scale
-
-            all_valid_states[orig_idx] = valid_states
-            valid_lens[orig_idx] = valid_states.shape[0]
+                    all_valid_states[orig_idx] = valid_states
+                    valid_lens[orig_idx] = valid_states.shape[0]
+                del hidden_states
 
         # Project all images in a single batched call.
         flat_valid_states = torch.cat(all_valid_states, dim=0).to(self.model_dtype)
@@ -1515,8 +1515,12 @@ class Gemma4ForConditionalGeneration(
 
         padding_positions = (pixel_position_ids == -1).all(dim=-1)
 
-        # Encode frames in chunks bounded by _encoder_chunk.
-        last_hidden_states_list: list[torch.Tensor] = []
+        # Encode and immediately pool frames per chunk bounded by _encoder_chunk
+        # so unpooled frame hidden states are never duplicated by torch.cat.
+        output_length = pixel_values.shape[1] // pooling_k2
+        all_frame_valid_states: list[torch.Tensor] = []
+        frame_valid_lens: list[int] = []
+
         for i in range(0, total_frames, max_batch_size):
             pv_chunk = pixel_values[i : i + max_batch_size]
             pp_chunk = pixel_position_ids[i : i + max_batch_size]
@@ -1534,35 +1538,29 @@ class Gemma4ForConditionalGeneration(
                     attention_mask=~pad_chunk,
                     pixel_position_ids=pp_chunk,
                 )
-            last_hidden_states_list.append(encoder_outputs.last_hidden_state)
+            chunk_hidden = encoder_outputs.last_hidden_state
+            del inputs_embeds, encoder_outputs
 
-        last_hidden_states = torch.cat(last_hidden_states_list, dim=0)
+            for j in range(chunk_hidden.shape[0]):
+                single_hidden = chunk_hidden[j].unsqueeze(0)
+                single_pos_ids = pp_chunk[j].unsqueeze(0)
+                single_pad_pos = pad_chunk[j].unsqueeze(0)
 
-        # Pool per frame to strip padding and reduce spatial resolution.
-        output_length = pixel_values.shape[1] // pooling_k2
-        all_frame_valid_states: list[torch.Tensor] = []
-        frame_valid_lens: list[int] = []
+                with gpu_sync_allowed():
+                    pooled_states, valid_mask = vt.pooler(
+                        hidden_states=single_hidden,
+                        pixel_position_ids=single_pos_ids,
+                        padding_positions=single_pad_pos,
+                        output_length=output_length,
+                    )
+                    valid_states = pooled_states[valid_mask]
 
-        for i in range(total_frames):
-            single_hidden = last_hidden_states[i].unsqueeze(0)
-            single_pos_ids = pixel_position_ids[i].unsqueeze(0)
-            single_pad_pos = padding_positions[i].unsqueeze(0)
+                if getattr(vt.config, "standardize", False):
+                    valid_states = (valid_states - vt.std_bias) * vt.std_scale
 
-            # As above, plus mask indexing that needs the count on the host.
-            with gpu_sync_allowed():
-                pooled_states, valid_mask = vt.pooler(
-                    hidden_states=single_hidden,
-                    pixel_position_ids=single_pos_ids,
-                    padding_positions=single_pad_pos,
-                    output_length=output_length,
-                )
-                valid_states = pooled_states[valid_mask]
-
-            if getattr(vt.config, "standardize", False):
-                valid_states = (valid_states - vt.std_bias) * vt.std_scale
-
-            all_frame_valid_states.append(valid_states)
-            frame_valid_lens.append(valid_states.shape[0])
+                all_frame_valid_states.append(valid_states)
+                frame_valid_lens.append(valid_states.shape[0])
+            del chunk_hidden
 
         # Project all frames in a single batched call.
         flat_valid_states = torch.cat(all_frame_valid_states, dim=0).to(
@@ -2140,6 +2138,14 @@ class Gemma4ForConditionalGeneration(
             is_multimodal=is_multimodal,
         )
 
+    def embed_input_ids_into(
+        self, input_ids: torch.Tensor, out: torch.Tensor
+    ) -> bool:
+        if self.per_layer_embeddings is not None:
+            return False
+        fn = getattr(self.language_model, "embed_input_ids_into", None)
+        return bool(fn is not None and fn(input_ids, out))
+
     # ------------------------------------------------------------------ #
     # Forward
     # ------------------------------------------------------------------ #
@@ -2268,11 +2274,16 @@ class Gemma4ForConditionalGeneration(
                     "embed_audio.",
                 ]
             )
+        self.language_model._defer_keqv_shrink = True
         loader = AutoWeightsLoader(
             self,
             ignore_unexpected_prefixes=ignore_prefixes,
         )
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        from .gemma4 import _shrink_gemma4_keqv_qkv_weights
+
+        _shrink_gemma4_keqv_qkv_weights(self.language_model)
+        return loaded
 
     # ------------------------------------------------------------------ #
     # LoRA / multimodal mapping

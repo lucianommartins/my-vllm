@@ -119,8 +119,13 @@ class DefaultModelState(ModelState):
                 input_ids_unpadded, mm_embeds, is_mm_embed
             )
         else:
-            input_embeddings = self.model.embed_input_ids(input_ids_unpadded)
-            self.inputs_embeds[: input_embeddings.shape[0]] = input_embeddings
+            embed_into = getattr(self.model, "embed_input_ids_into", None)
+            n_in = input_ids_unpadded.shape[0]
+            if embed_into is None or not embed_into(
+                input_ids_unpadded, self.inputs_embeds[:n_in]
+            ):
+                input_embeddings = self.model.embed_input_ids(input_ids_unpadded)
+                self.inputs_embeds[: input_embeddings.shape[0]] = input_embeddings
             inputs_embeds = self.inputs_embeds
 
         if self.prompt_embeds_state is not None:

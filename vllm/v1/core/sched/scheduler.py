@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -57,6 +58,7 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
+    SlidingWindowSpec,
     KVCacheConfig,
     MambaSpec,
     get_mamba_prefill_checkpoint_position,
@@ -427,6 +429,49 @@ class Scheduler(SchedulerInterface):
         )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
+        self._swa_group_specs = [
+            (g.kv_cache_spec.sliding_window, g.kv_cache_spec.block_size)
+            for g in kv_cache_config.kv_cache_groups
+            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
+        ]
+        self._full_group_block_sizes = [
+            g.kv_cache_spec.block_size
+            for g in kv_cache_config.kv_cache_groups
+            if not isinstance(g.kv_cache_spec, SlidingWindowSpec)
+        ]
+        self._swa_steady_blocks = sum(
+            cdiv(w - 1, bs) + 1 for w, bs in self._swa_group_specs
+        )
+        self._swa_adaptive_chunk_backoff = (
+            bool(self._swa_group_specs)
+            and not self.has_mamba_layers
+            and self.scheduler_config.enable_chunked_prefill
+            and os.environ.get("VLLM_SWA_ADAPTIVE_CHUNK_BACKOFF", "1") != "0"
+        )
+        if self._swa_adaptive_chunk_backoff:
+            logger.info_once(
+                "Enabled adaptive SWA chunked-prefill backoff (swa_groups=%d, swa_steady_blocks=%d, full_bs=%s)",
+                len(self._swa_group_specs),
+                self._swa_steady_blocks,
+                tuple(self._full_group_block_sizes),
+            )
+        self._swa_tail_only_alloc = (
+            bool(self._swa_group_specs)
+            and not self.has_mamba_layers
+            and not self.cache_config.enable_prefix_caching
+            and os.environ.get("VLLM_GEMMA4_SLIDING_TAIL_ALLOC", "1") != "0"
+            and os.environ.get("VLLM_GEMMA4_SLIDING_TAIL_CONTIG", "1") != "0"
+            and os.environ.get("VLLM_GEMMA4_FUSED_QKV_SM90", "1") != "0"
+        )
+        self._swa_tail_only_min_tokens = int(
+            os.environ.get("VLLM_GEMMA4_SLIDING_TAIL_ALLOC_MIN_TOKENS", "4096")
+        )
+        if self._swa_tail_only_alloc:
+            logger.info_once(
+                "Enabled tail-only SWA prefill block allocation (min_tokens=%d, swa_groups=%d)",
+                self._swa_tail_only_min_tokens,
+                len(self._swa_group_specs),
+            )
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
@@ -919,6 +964,42 @@ class Scheduler(SchedulerInterface):
                     if new_blocks is not None:
                         # The request can be scheduled.
                         break
+
+                    if (
+                        self._swa_adaptive_chunk_backoff
+                        and num_new_tokens > 256
+                        and self.num_lookahead_tokens == 0
+                        and self.num_prefill_lookahead == 0
+                        and not request.has_encoder_inputs
+                        and request.num_computed_tokens < request.num_prompt_tokens
+                    ):
+                        free_blocks = (
+                            self.kv_cache_manager.block_pool.get_num_free_blocks()
+                        )
+                        decode_margin = max(128, 16 * len(self.running))
+                        for cand_chunk in (4096, 2048, 1024, 512, 256):
+                            if cand_chunk >= num_new_tokens:
+                                continue
+                            if cand_chunk > 512:
+                                c_blks = sum(
+                                    cdiv(cand_chunk, bs)
+                                    for _, bs in self._swa_group_specs
+                                ) + sum(
+                                    cdiv(cand_chunk, bs)
+                                    for bs in self._full_group_block_sizes
+                                )
+                                if free_blocks - c_blks < decode_margin:
+                                    continue
+                            new_blocks = self.kv_cache_manager.allocate_slots(
+                                request,
+                                cand_chunk,
+                                num_lookahead_tokens=0,
+                            )
+                            if new_blocks is not None:
+                                num_new_tokens = cand_chunk
+                                break
+                        if new_blocks is not None:
+                            break
 
                     if (
                         self.connector is not None
@@ -1431,6 +1512,86 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                # `scheduled_new_reqs` are already appended to `self.running`
+                # with `num_computed_tokens == 0` until the end of `schedule()`.
+                # Exclude them from `_has_running_prefill` and headroom
+                # double-counting so req #2..#k on multi-prefill steps retain
+                # lossless tail-only SWA allocation.
+                _new_req_ids = (
+                    {r.request_id for r in scheduled_new_reqs}
+                    if scheduled_new_reqs
+                    else ()
+                )
+                _has_running_prefill = bool(scheduled_resumed_reqs) or any(
+                    _rr.num_computed_tokens < _rr.num_prompt_tokens
+                    for _rr in self.running
+                    if _rr.request_id not in _new_req_ids
+                )
+                _tail_deficit = request.num_prompt_tokens - num_tokens_past_hit
+                if (
+                    self._swa_tail_only_alloc
+                    and not _has_running_prefill
+                    and not self._inflight_prefills
+                    and bool(scheduled_new_reqs)
+                    and request.num_computed_tokens == 0
+                    and not request.has_encoder_inputs
+                    and num_replay_tokens == 0
+                    and request.num_prompt_tokens >= self._swa_tail_only_min_tokens
+                    and request.num_prompt_tokens <= self.max_num_scheduled_tokens
+                    and 0 < _tail_deficit <= 256
+                ):
+                    break
+                _use_tail_only_swa = (
+                    self._swa_tail_only_alloc
+                    and not _has_running_prefill
+                    and not self._inflight_prefills
+                    and request.num_computed_tokens == 0
+                    and all(
+                        _sr.num_computed_tokens == 0
+                        for _sr in scheduled_new_reqs
+                    )
+                    and num_new_local_computed_tokens == 0
+                    and num_external_computed_tokens == 0
+                    and num_replay_tokens == 0
+                    and not load_kv_async
+                    and effective_lookahead_tokens == 0
+                    and self.num_prefill_lookahead == 0
+                    and not pad_spec_decode
+                    and not request.has_encoder_inputs
+                    and num_encoder_tokens == 0
+                    and (
+                        request.sampling_params is None
+                        or not request.sampling_params.prompt_logprobs
+                    )
+                    and _tail_deficit == 0
+                    and num_tokens_past_hit >= self._swa_tail_only_min_tokens
+                    and len(self.running) < 32
+                )
+                if _use_tail_only_swa and self.running:
+                    # Reserve decode-growth headroom for active full-attention
+                    # sequences (scales automatically with full-attn block_size:
+                    # 40 blks/req at bs=32, 20 blks/req at bs=64 K-only) so
+                    # unchunked tail-only admission does not over-admit and
+                    # trigger mid-decode preemptions on mixed 4096/1024.
+                    _steady_tail = self._swa_steady_blocks + sum(
+                        cdiv(num_tokens_past_hit, bs)
+                        for bs in self._full_group_block_sizes
+                    )
+                    _tail_headroom = 0
+                    for _r in (*self.running, request):
+                        _mt = _r.max_tokens
+                        _rem = 1024 if _mt is None else (_mt - _r.num_output_tokens)
+                        if _rem <= 0:
+                            continue
+                        _cap = 1024 if _rem > 1024 else _rem
+                        _tail_headroom += sum(
+                            cdiv(_cap, bs) for bs in self._full_group_block_sizes
+                        )
+                    _free_tail = (
+                        self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    )
+                    if _free_tail < _steady_tail + _tail_headroom:
+                        _use_tail_only_swa = False
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1445,10 +1606,86 @@ class Scheduler(SchedulerInterface):
                         else ()
                     ),
                     num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    full_sequence_must_fit=(
+                        False if _use_tail_only_swa else self.scheduler_reserve_full_isl
+                    ),
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    tail_only_sliding=_use_tail_only_swa,
                 )
+
+                if (
+                    new_blocks is None
+                    and self._swa_adaptive_chunk_backoff
+                    and not self._inflight_prefills
+                    and num_new_tokens > 512
+                    and num_replay_tokens == 0
+                    and not load_kv_async
+                    and num_external_computed_tokens == 0
+                    and effective_lookahead_tokens == 0
+                    and not request.has_encoder_inputs
+                    and not pad_spec_decode
+                    and self.num_prefill_lookahead == 0
+                ):
+                    steady_blocks = self._swa_steady_blocks + sum(
+                        cdiv(request.num_prompt_tokens, bs)
+                        for bs in self._full_group_block_sizes
+                    )
+                    free_blocks = (
+                        self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    )
+                    headroom = max(384, 48 * len(self.running))
+                    if free_blocks >= steady_blocks + headroom:
+                        for cand_chunk in (4096, 2048, 1024, 512):
+                            if cand_chunk >= num_new_tokens:
+                                continue
+                            # Leave room for the next async chunk plus active
+                            # decode growth before remove_skipped_blocks frees
+                            # sliding-window blocks from the prior step.
+                            chunk_blks = sum(
+                                cdiv(cand_chunk, bs)
+                                for _, bs in self._swa_group_specs
+                            ) + sum(
+                                cdiv(cand_chunk, bs)
+                                for bs in self._full_group_block_sizes
+                            )
+                            next_toks = 1024 if cand_chunk >= 2048 else 512
+                            next_min_blks = (
+                                sum(
+                                    cdiv(next_toks, bs)
+                                    for _, bs in self._swa_group_specs
+                                )
+                                + sum(
+                                    cdiv(next_toks, bs)
+                                    for bs in self._full_group_block_sizes
+                                )
+                                if cand_chunk < num_new_tokens
+                                else 0
+                            )
+                            decode_margin = max(128, 16 * len(self.running))
+                            if (
+                                free_blocks - chunk_blks
+                                < next_min_blks + decode_margin
+                                and cand_chunk > 512
+                            ):
+                                continue
+                            new_blocks = self.kv_cache_manager.allocate_slots(
+                                request,
+                                cand_chunk,
+                                num_new_computed_tokens=num_new_local_computed_tokens,
+                                new_computed_blocks=new_computed_blocks,
+                                num_lookahead_tokens=0,
+                                num_external_computed_tokens=0,
+                                delay_cache_blocks=False,
+                                skip_zeroing_group_ids=(),
+                                num_encoder_tokens=num_encoder_tokens,
+                                full_sequence_must_fit=False,
+                                reserved_blocks=reserved_blocks,
+                                has_scheduled_reqs=bool(self.running),
+                            )
+                            if new_blocks is not None:
+                                num_new_tokens = cand_chunk
+                                break
 
                 if new_blocks is None:
                     # The request cannot be scheduled.

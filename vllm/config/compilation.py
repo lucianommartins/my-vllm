@@ -1223,6 +1223,16 @@ class CompilationConfig:
                         self.pass_config.fuse_qk_norm_rope_kvcache = False
                     self.splitting_ops.append("vllm::unified_kv_cache_update")
                     self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
+                    self.splitting_ops.append("vllm::gemma4_31b_last_layer_prune")
+                    self.splitting_ops.append("vllm::gemma4_qkv_norm_rope_cache")
+                    self.splitting_ops.append("vllm::gemma4_qkv_proj_norm_rope_cache")
+                    self.splitting_ops.append("vllm::gemma4_keqv_attn_inplace")
+                    self.splitting_ops.append("vllm::gemma4_keqv_attn_oproj")
+                    self.splitting_ops.append("vllm::gemma4_keqv_attn_oproj_into")
+                    self.splitting_ops.append(
+                        "vllm::gemma4_keqv_attn_oproj_post_norm_into"
+                    )
+                    self.splitting_ops.append("vllm::gemma4_31b_oproj_consume_into")
 
             elif len(self.splitting_ops) == 0:
                 if (

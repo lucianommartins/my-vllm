@@ -2646,6 +2646,33 @@ class VllmConfig:
                     cudagraph_capture_sizes += list(
                         range(256, max_cudagraph_capture_size + 1, 16)
                     )
+                from vllm.platforms import current_platform as _cp
+                _text_cfg = (
+                    getattr(self.model_config, "hf_text_config", None)
+                    if self.model_config is not None
+                    else None
+                )
+                if (
+                    _text_cfg is not None
+                    and getattr(_text_cfg, "model_type", None) == "gemma4_text"
+                    and getattr(_text_cfg, "hidden_size", 0) >= 5376
+                    and not getattr(_text_cfg, "enable_moe_block", False)
+                    and max_cudagraph_capture_size >= 16
+                    and _cp.is_cuda()
+                    and _cp.is_device_capability(90)
+                    and os.environ.get("VLLM_GEMMA4_FINE_TRIMMED_GRAPHS", "1") != "0"
+                ):
+                    # Exact decode sizes 1..16 eliminate M=3..15 padding while
+                    # trimming dense >32 buckets (51 -> 24 graphs, max 256)
+                    # reclaims CUDAGraph VRAM for extra KV-cache blocks on 31B.
+                    cudagraph_capture_sizes = [
+                        s
+                        for s in (
+                            list(range(1, 17))
+                            + [24, 32, 48, 64, 96, 128, 192, 256]
+                        )
+                        if s <= max_num_tokens and s <= max_cudagraph_capture_size
+                    ]
                 # ensure max_num_tokens is captured if within max capture size
                 if (
                     max_num_tokens <= max_cudagraph_capture_size

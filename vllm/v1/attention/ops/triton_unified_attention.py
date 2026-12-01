@@ -291,7 +291,16 @@ def kernel_unified_attention(
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    # 3D only: split the pruned sliding-window tile range (not the whole
+    # sequence) across the segments, and run every segment program to the
+    # epilogue. Default False keeps the original partition.
+    SEGMENT_WINDOW: tl.constexpr = False,
+    # Defer non-TD V tile load until after Q@K^T and softmax_step so K and V
+    # do not co-reside in shared memory on SM80 2D prefill.
+    STAGE_V_AFTER_SOFTMAX: tl.constexpr = False,
 ):
+    # True when the segments partition the whole sequence (original 3D split).
+    SEQ_SPLIT: tl.constexpr = IS_3D and not SEGMENT_WINDOW
     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
         KV_QUANT_MODE <= 3
@@ -321,11 +330,13 @@ def kernel_unified_attention(
     if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
         return
 
-    if IS_3D:
+    if SEQ_SPLIT:
         tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
         if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
             return
     else:
+        # 2D, or 3D with SEGMENT_WINDOW (slice computed after the window
+        # bounds below; no early return, so every segment slot is written).
         tiles_per_segment = 0
 
     # Number of valid query rows in this block (used by TD descriptor
@@ -411,7 +422,7 @@ def kernel_unified_attention(
         num_queries_per_kv,
         SLIDING_WINDOW,
         USE_MM_PREFIX,
-        IS_3D,
+        SEQ_SPLIT,
         USE_CAUSAL,
         USE_PER_SEQ_CAUSAL,
         CHUNK_LOOKBACK,
@@ -422,6 +433,13 @@ def kernel_unified_attention(
         mm_prefix_range_ptr,
         seq_idx,
     )
+    if IS_3D and SEGMENT_WINDOW:
+        # Equal slices of [loop_lo, loop_hi). A slice past the end is empty
+        # and stores M=-inf, which reduce_segments treats as invalid.
+        seg_tiles = cdiv_fn(loop_hi - loop_lo, NUM_SEGMENTS_PER_SEQ)
+        seg_lo = loop_lo + segm_idx * seg_tiles
+        loop_hi = tl.minimum(seg_lo + seg_tiles, loop_hi)
+        loop_lo = seg_lo
 
     # iterate through tiles (now limited to the sliding window range)
     for j in range(loop_lo, loop_hi):
@@ -472,12 +490,6 @@ def kernel_unified_attention(
                 HEAD_SIZE_PADDED,
             )
         else:
-            v_offset = (
-                physical_block_idx[:, None] * stride_v_cache_0
-                + kv_head_idx * stride_v_cache_2
-                + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
-            )
             k_offset = (
                 physical_block_idx[None, :] * stride_k_cache_0
                 + kv_head_idx * stride_k_cache_2
@@ -490,14 +502,22 @@ def kernel_unified_attention(
                 mask=dim_mask[:, None] & tile_mask[None, :],
                 other=0.0,
             )
-            # V : (TILE_SIZE, HEAD_SIZE)
-            V_load = tl.load(
-                value_cache_ptr + v_offset,
-                mask=dim_mask[None, :] & tile_mask[:, None],
-                other=0.0,
-            )
+            if not STAGE_V_AFTER_SOFTMAX:
+                v_offset = (
+                    physical_block_idx[:, None] * stride_v_cache_0
+                    + kv_head_idx * stride_v_cache_2
+                    + offs_d[None, :] * stride_v_cache_3
+                    + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                )
+                # V : (TILE_SIZE, HEAD_SIZE)
+                V_load = tl.load(
+                    value_cache_ptr + v_offset,
+                    mask=dim_mask[None, :] & tile_mask[:, None],
+                    other=0.0,
+                )
         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
-        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
+        if USE_TD or not STAGE_V_AFTER_SOFTMAX:
+            V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -567,6 +587,20 @@ def kernel_unified_attention(
 
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
+
+        if (not USE_TD) and STAGE_V_AFTER_SOFTMAX:
+            v_offset = (
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + offs_d[None, :] * stride_v_cache_3
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            )
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
+            )
+            V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
         if SLIDING_WINDOW:
             qpos_lo = q_block_local_idx * BLOCK_Q
@@ -719,6 +753,8 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    # Must match the attention kernel's SEGMENT_WINDOW for this launch.
+    SEGMENT_WINDOW: tl.constexpr = False,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -737,11 +773,15 @@ def reduce_segments(
         return
 
     # number of segments for this particular sequence
-    num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    if SEGMENT_WINDOW:
+        # The attention kernel wrote every slot (empty slices as M=-inf).
+        act_num_segments = NUM_SEGMENTS_PER_SEQ
+    else:
+        num_segments = NUM_SEGMENTS_PER_SEQ
+        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+        act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
 
     # create masks for subsequent loads
-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
@@ -825,6 +865,246 @@ def _get_tile_size(
     return 16 if element_size >= 2 else 32
 
 
+_SM80_EXT_CACHED = None
+_FA2_VARLEN_FWD_CACHED = None
+_FA2_CHECKED = False
+_IS_SM80_CACHED: bool | None = None
+
+
+def _is_sm80() -> bool:
+    global _IS_SM80_CACHED
+    val = _IS_SM80_CACHED
+    if val is None:
+        import os
+        val = (
+            os.environ.get("VLLM_GEMMA4_SM80_FAST_ATTN", "1") != "0"
+            and current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability((8, 0))
+                or current_platform.is_device_capability((9, 0))
+            )
+        )
+        _IS_SM80_CACHED = val
+    return val
+
+
+def _get_sm80_ext_fast():
+    global _SM80_EXT_CACHED
+    ext = _SM80_EXT_CACHED
+    if ext is None:
+        from vllm._gemma4_31b_attn_sm90 import get_gemma4_31b_attn_ext as get_gemma4_sm80_ext
+
+        ext = get_gemma4_sm80_ext()
+        _SM80_EXT_CACHED = ext
+    return ext
+
+
+def _get_fa2_varlen_fwd():
+    global _FA2_VARLEN_FWD_CACHED, _FA2_CHECKED
+    if not _FA2_CHECKED:
+        try:
+            from vllm.vllm_flash_attn import flash_attn_varlen_func  # noqa: F401
+
+            fa2_ns = getattr(torch.ops, "_vllm_fa2_C", None)
+            fn = getattr(fa2_ns, "varlen_fwd", None) if fa2_ns is not None else None
+        except Exception:
+            fn = None
+        _FA2_VARLEN_FWD_CACHED = fn
+        _FA2_CHECKED = True
+    return _FA2_VARLEN_FWD_CACHED
+
+
+def _run_fa2_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    seqused_k: torch.Tensor,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    window_size: tuple[int, int] | list[int],
+    block_table: torch.Tensor,
+    fa2_fwd=None,
+) -> None:
+    if fa2_fwd is None:
+        fa2_fwd = _get_fa2_varlen_fwd()
+    if (
+        fa2_fwd is not None
+        and block_table.dtype == torch.int32
+        and block_table.stride(-1) == 1
+        and cu_seqlens_q.dtype == torch.int32
+        and cu_seqlens_q.is_contiguous()
+        and seqused_k.dtype == torch.int32
+        and seqused_k.is_contiguous()
+    ):
+        logger.info_once(
+            "Enabled SM80 direct _vllm_fa2_C.varlen_fwd paged prefill on head_size=256"
+        )
+        fa2_fwd(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            cu_seqlens_q,
+            seqused_k,
+            None,
+            block_table,
+            None,
+            max_seqlen_q,
+            max_seqlen_k,
+            0.0,
+            softmax_scale,
+            False,
+            True,
+            window_size[0],
+            window_size[1],
+            0.0,
+            False,
+            0,
+            None,
+        )
+        return
+    from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+    logger.info_once(
+        "Enabled SM80 zero-copy C++ FA2 paged prefill on head_size=256"
+    )
+    flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        max_seqlen_q=max_seqlen_q,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seqused_k,
+        softmax_scale=softmax_scale,
+        causal=True,
+        window_size=list(window_size),
+        softcap=0.0,
+        block_table=block_table,
+        fa_version=2,
+    )
+
+
+def _run_sm80_fa2_tail(
+    rc: int,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    seqused_k: torch.Tensor,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    window_size: tuple[int, int] | list[int],
+    block_table: torch.Tensor,
+    num_decode_reqs: int,
+    cu_seqlens_q_prefill: torch.Tensor | None,
+    fa2_fwd=None,
+) -> None:
+    if rc == 2:
+        num_seqs = seqused_k.shape[0]
+        _run_fa2_varlen(
+            q[num_decode_reqs:],
+            k,
+            v,
+            out[num_decode_reqs:],
+            cu_seqlens_q_prefill,
+            max_seqlen_q,
+            seqused_k[num_decode_reqs:num_seqs],
+            max_seqlen_k,
+            softmax_scale,
+            window_size,
+            block_table[num_decode_reqs:num_seqs],
+            fa2_fwd=fa2_fwd,
+        )
+    else:
+        _run_fa2_varlen(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            window_size,
+            block_table,
+            fa2_fwd=fa2_fwd,
+        )
+
+
+def unified_attention_sm80_fast(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    seqused_k: torch.Tensor,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    window_size: tuple[int, int] | list[int],
+    block_table: torch.Tensor,
+    softmax_segm_output: torch.Tensor | None,
+    softmax_segm_max: torch.Tensor | None,
+    softmax_segm_expsum: torch.Tensor | None,
+    num_decode_reqs: int = 0,
+    cu_seqlens_q_prefill: torch.Tensor | None = None,
+) -> bool:
+    """Fast-path dispatcher for SM80 bfloat16 GQA=8 causal attention."""
+    if k.size(2) == 1 and q.size(1) == 16 and q.size(2) == 512:
+        k = k.expand(-1, -1, 2, -1)
+        v = v.expand(-1, -1, 2, -1)
+    rc = _get_sm80_ext_fast().dispatch_sm80_fast_attn(
+        out,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        max_seqlen_q,
+        seqused_k,
+        softmax_scale,
+        window_size[0],
+        window_size[1],
+        block_table,
+        softmax_segm_output,
+        softmax_segm_max,
+        softmax_segm_expsum,
+        num_decode_reqs,
+        cu_seqlens_q_prefill,
+        0.0,
+    )
+    if rc == 1:
+        return True
+    if rc == 0:
+        return False
+    _run_sm80_fa2_tail(
+        rc,
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        max_seqlen_q,
+        seqused_k,
+        max_seqlen_k,
+        softmax_scale,
+        window_size,
+        block_table,
+        num_decode_reqs,
+        cu_seqlens_q_prefill,
+        fa2_fwd=_get_fa2_varlen_fwd(),
+    )
+    return True
+
+
 def unified_attention(
     q,
     k,
@@ -873,6 +1153,11 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    # Split the pruned sliding-window range across the 3D segments (see
+    # SEGMENT_WINDOW). Default False keeps the original partition.
+    segment_sliding_window: bool = False,
+    num_decode_reqs: int = 0,
+    cu_seqlens_q_prefill: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -980,6 +1265,107 @@ def unified_attention(
         launch_num_warps = 8
         launch_num_stages = 2
 
+    # SM80 (A100) 2D prefill retiling for Gemma4-class large head dimensions
+    # (hd=512 global GQA=8 where default BM=16, warps=4 spills 14 regs/thread at
+    # BLOCK_Q=2, and hd=256 sliding GQA<=8). Strictly gated on max_seqlen_q >
+    # MAX_3D_QUERY_LEN so both 3D decode and 2D high-batch decode stay untouched.
+    is_sm80 = _is_sm80()
+    is_sm80_prefill = (
+        is_sm80
+        and max_seqlen_q > MAX_3D_QUERY_LEN
+        and num_queries_per_kv <= 8
+        and q.element_size() == 2
+        and not use_td
+        and (head_size == 256 or (head_size == 512 and num_queries_per_kv == 8))
+        and kv_quant_mode == KVQuantMode.NONE
+        and not use_alibi_slopes
+        and not use_qq_bias
+        and not use_rswa
+        and sinks is None
+        and not use_per_seq_causal
+        and chunk_lookback < 0
+    )
+    plain_sm80_prefill = is_sm80_prefill and not use_mm_prefix and softcap <= 0
+    if (
+        is_sm80
+        and use_causal
+        and not is_batch_invariant
+        and not use_td
+        and window_size[1] <= 0
+        and output_scale is None
+        and q_descale is None
+        and softcap <= 0
+        and not use_mm_prefix
+        and kv_quant_mode == KVQuantMode.NONE
+        and not use_alibi_slopes
+        and not use_qq_bias
+        and not use_rswa
+        and sinks is None
+        and not use_per_seq_causal
+        and chunk_lookback < 0
+    ):
+        if unified_attention_sm80_fast(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            window_size=window_size,
+            block_table=block_table,
+            softmax_segm_output=softmax_segm_output,
+            softmax_segm_max=softmax_segm_max,
+            softmax_segm_expsum=softmax_segm_expsum,
+            num_decode_reqs=num_decode_reqs,
+            cu_seqlens_q_prefill=cu_seqlens_q_prefill,
+        ):
+            return
+        if (
+            plain_sm80_prefill
+            and head_size == 256
+            and block_size % 16 == 0
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and q.stride(-1) == 1
+            and out.stride(-1) == 1
+            and k.stride(-1) == 1
+            and v.stride(-1) == 1
+            and q.dtype == k.dtype == v.dtype == out.dtype
+        ):
+            _run_fa2_varlen(
+                q,
+                k,
+                v,
+                out,
+                cu_seqlens_q,
+                max_seqlen_q,
+                seqused_k,
+                max_seqlen_k,
+                softmax_scale,
+                window_size,
+                block_table,
+            )
+            return
+    stage_v_after_softmax = False
+    if is_sm80_prefill:
+        launch_num_warps = 8
+        if head_size == 512 and num_queries_per_kv == 8:
+            BLOCK_M = 32
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            launch_num_stages = 1 if plain_sm80_prefill else 2
+        elif head_size == 256:
+            BLOCK_M = 64 if plain_sm80_prefill else 32
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            launch_num_stages = 1 if plain_sm80_prefill else 2
+            stage_v_after_softmax = True
+        logger.info_once(
+            "Enabled SM80 2D prefill retiling on head_size=%d (BLOCK_M=%d, warps=8)",
+            head_size,
+            BLOCK_M,
+        )
+
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
     # However, it is slow to realize the query_lens on cpu.
@@ -1012,6 +1398,11 @@ def unified_attention(
     # path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
     if tuned_large_head:
         TILE_SIZE_PREFILL = 128
+    elif is_sm80_prefill:
+        if head_size == 512 and num_queries_per_kv == 8:
+            TILE_SIZE_PREFILL = 64 if plain_sm80_prefill else 32
+        elif head_size == 256:
+            TILE_SIZE_PREFILL = 64
 
     # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
     # ``tl.static_assert`` in the kernel).  The default prefill tile
@@ -1089,6 +1480,16 @@ def unified_attention(
     if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
         use_3d = False
+    # Window-range split only where compute_tile_loop_bounds prunes to the
+    # sliding window (plain, or mm_prefix clamped by the window).
+    segment_window = (
+        use_3d
+        and segment_sliding_window
+        and sliding_window_val > 0
+        and chunk_lookback < 0
+        and not use_rswa
+        and (not use_mm_prefix or mm_prefix_clamp_sliding_window)
+    )
 
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
@@ -1204,10 +1605,19 @@ def unified_attention(
         USE_TD=use_td,
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        SEGMENT_WINDOW=segment_window,
+        STAGE_V_AFTER_SOFTMAX=stage_v_after_softmax and not use_3d,
         **launch_kwargs,
     )
 
     if use_3d:
+        # 64 segments x head_size_padded >= 512 holds 32K fp32 values per
+        # program; 8 warps cuts per-thread registers and speeds up reduction.
+        reduce_launch_kwargs = (
+            {"num_warps": 8}
+            if num_par_softmax_segments >= 64 and head_size_padded >= 512
+            else {}
+        )
         reduce_segments[(q.shape[0], num_query_heads)](
             output_ptr=out,
             segm_output_ptr=softmax_segm_output,
@@ -1227,4 +1637,6 @@ def unified_attention(
             BLOCK_Q=BLOCK_Q,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             USE_FP8=output_scale is not None,
+            SEGMENT_WINDOW=segment_window,
+            **reduce_launch_kwargs,
         )

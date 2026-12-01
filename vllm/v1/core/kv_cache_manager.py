@@ -390,6 +390,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        tail_only_sliding: bool = False,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -479,6 +480,49 @@ class KVCacheManager:
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
+        _tail_mgrs = ()
+        if tail_only_sliding and not self.enable_caching:
+            _tail_mgrs = tuple(
+                m
+                for m in self.coordinator.single_type_managers
+                if hasattr(m, "_tail_only_alloc_once")
+            )
+            for _m in _tail_mgrs:
+                _m._tail_only_alloc_once = True
+        try:
+            return self._allocate_slots_impl(
+                request=request,
+                num_new_tokens=num_new_tokens,
+                num_new_computed_tokens=num_new_computed_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_lookahead_tokens=num_lookahead_tokens,
+                num_external_computed_tokens=num_external_computed_tokens,
+                delay_cache_blocks=delay_cache_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                full_sequence_must_fit=full_sequence_must_fit,
+                reserved_blocks=reserved_blocks,
+                has_scheduled_reqs=has_scheduled_reqs,
+                skip_zeroing_group_ids=skip_zeroing_group_ids,
+            )
+        finally:
+            for _m in _tail_mgrs:
+                _m._tail_only_alloc_once = False
+
+    def _allocate_slots_impl(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: KVCacheBlocks | None = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+    ) -> KVCacheBlocks | None:
         if (
             num_new_tokens == 0
             and num_external_computed_tokens == 0

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 """NOTE: Coding style guide for this file:
 This model runner is shared by all models: text and multimodal, generative
 and embedding, public and private. As a result, this file must only contain
@@ -196,6 +197,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+_GEMMA4_FAST_DECODE_TAIL = os.environ.get("VLLM_GEMMA4_FAST_DECODE_TAIL", "1") != "0"
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -333,6 +335,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        self._static_arange_i32 = torch.arange(
+            self.max_num_reqs + 1, device=self.device, dtype=torch.int32
+        )
+        self._static_zeros_i32 = torch.zeros(
+            self.max_num_reqs, device=self.device, dtype=torch.int32
+        )
+        self._static_arange_i32_np = np.arange(self.max_num_reqs + 1, dtype=np.int32)
+        self._cached_qsl_decode_reqs: int = -1
+        self._cached_idx_mapping_bytes: bytes | None = None
+        self._cached_idx_mapping_gpu: torch.Tensor | None = None
+        self._dirty_seq_lens: int = self.max_num_reqs
+        self._dirty_slot_tokens: int = self.max_num_tokens
+        self._fused_pre_meta_done: bool = False
+        self._last_step_pure_1tok_decode: bool = False
+        self._io_sm90_ext_checked: bool = False
+        self._io_sm90_ext: Any = None
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
@@ -1077,6 +1095,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.encoder_runner.profile_encoder_cache(
                     dummy_mm_inputs, mm_budget
                 )
+                self.reset_encoder_cache()
 
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
@@ -1089,6 +1108,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_last_pp_rank:
             assert sample_hidden_states is not None
             if self.pooling_runner is None:
+                hidden_states = None
                 self._dummy_sampler_run(sample_hidden_states)
             else:
                 self._dummy_pooler_run(hidden_states)
@@ -1462,9 +1482,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
+        if _GEMMA4_FAST_DECODE_TAIL and idx_mapping_np.dtype == np.int64:
+            _idx_key = idx_mapping_np.tobytes()
+            if (
+                _idx_key == self._cached_idx_mapping_bytes
+                and self._cached_idx_mapping_gpu is not None
+            ):
+                idx_mapping = self._cached_idx_mapping_gpu
+            else:
+                idx_mapping = async_tensor_h2d(
+                    idx_mapping_np, device=self.device, dtype=torch.int64
+                )
+                self._cached_idx_mapping_bytes = _idx_key
+                self._cached_idx_mapping_gpu = idx_mapping
+        else:
+            idx_mapping = async_tensor_h2d(
+                idx_mapping_np, device=self.device, dtype=torch.int64
+            )
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
@@ -1474,14 +1508,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_reqs + 1, device=self.device, dtype=torch.int32
-            )
+            if _GEMMA4_FAST_DECODE_TAIL and num_reqs <= self.max_num_reqs:
+                cu_num_logits_np = self._static_arange_i32_np[: num_reqs + 1]
+                cu_num_logits = self._static_arange_i32[: num_reqs + 1]
+                expanded_local_pos = self._static_zeros_i32[:num_reqs]
+            else:
+                cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+                cu_num_logits = torch.arange(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
+                expanded_local_pos = torch.zeros(
+                    num_reqs, dtype=torch.int32, device=self.device
+                )
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(
-                num_reqs, dtype=torch.int32, device=self.device
-            )
         else:
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
@@ -1526,7 +1565,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        _is_pure_1tok_decode = (
+            _GEMMA4_FAST_DECODE_TAIL
+            and not batch_req_state.has_prefill
+            and num_tokens == num_reqs
+            and adaptive_verification is None
+        )
+        if _is_pure_1tok_decode and self._cached_qsl_decode_reqs == num_reqs:
+            pass
+        else:
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+            self._cached_qsl_decode_reqs = num_reqs if _is_pure_1tok_decode else -1
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -1554,30 +1603,99 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
+        self._fused_pre_meta_done = False
+        self._last_step_pure_1tok_decode = False
+        _can_fuse_decode_pre = (
+            _is_pure_1tok_decode
+            and total_num_draft_tokens == 0
+            and total_num_logits == num_reqs
+            and 1 <= num_reqs <= self.max_num_reqs
+            and self.pcp_manager is None
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and self.input_buffers.positions.ndim == 1
+            and self.block_tables.num_kv_cache_groups > 0
+            and self.block_tables.cp_size == 1
+            and idx_mapping.dtype == torch.int64
+            and self.input_buffers.positions.dtype == torch.int64
+            and self.req_states.last_sampled_tokens.dtype == torch.int64
         )
-        seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        if _can_fuse_decode_pre and not self._io_sm90_ext_checked:
+            self._io_sm90_ext_checked = True
+            try:
+                from vllm._gemma4_31b_io_sm90 import get_gemma4_31b_io_sm90_ext
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+                self._io_sm90_ext = get_gemma4_31b_io_sm90_ext()
+            except Exception:
+                self._io_sm90_ext = None
+        if _can_fuse_decode_pre and self._io_sm90_ext is not None:
+            _bt = self.block_tables
+            _mask_swa = _bt.has_sliding_window_groups
+            _num_rows = max(num_reqs_padded, _bt._num_dirty_rows)
+            _bt._num_dirty_rows = num_reqs
+            _sl_clear = min(
+                self.input_buffers.seq_lens.shape[0],
+                max(num_reqs_padded, self._dirty_seq_lens),
+            )
+            self._dirty_seq_lens = num_reqs
+            _sm_clear = min(
+                _bt.slot_mappings.shape[1],
+                max(num_tokens_after_padding, self._dirty_slot_tokens),
+            )
+            self._dirty_slot_tokens = num_reqs
+            self._io_sm90_ext.fused_decode_pre_meta(
+                idx_mapping,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.last_sampled_tokens,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+                self.input_buffers.input_ids,
+                _sl_clear,
+                _bt.block_table_ptrs,
+                _bt.input_block_table_ptrs,
+                _bt.block_table_strides,
+                _bt.num_blocks.gpu,
+                _bt.sliding_window_reach,
+                _bt.block_sizes_tensor,
+                _bt.slot_mapping_enabled,
+                _bt.slot_mappings,
+                _num_rows,
+                _sm_clear,
+                _mask_swa,
+            )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+            logits_indices = self._static_arange_i32[:num_reqs]
+            self._fused_pre_meta_done = True
+            self._last_step_pure_1tok_decode = True
+        else:
+            self._dirty_seq_lens = self.max_num_reqs
+            self._dirty_slot_tokens = self.max_num_tokens
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1656,6 +1774,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
+        if self._fused_pre_meta_done:
+            self._fused_pre_meta_done = False
+            _bt = self.block_tables
+            return (
+                tuple(t[: input_batch.num_reqs_after_padding] for t in _bt.input_block_tables),
+                _bt.slot_mappings[:, : input_batch.num_tokens_after_padding],
+            )
+        self._dirty_slot_tokens = self.block_tables.slot_mappings.shape[1]
 
         # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
         block_tables = self.block_tables.gather_block_tables(
@@ -1715,7 +1841,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            n_tok = input_batch.num_tokens
+            n_req = input_batch.num_reqs
+            if (
+                _GEMMA4_FAST_DECODE_TAIL
+                and input_batch.num_draft_tokens == 0
+                and self.model_state.num_new_sampled_tokens_per_step == 1
+                and input_batch.logits_indices.shape[0] == n_req
+                and 0 < n_tok <= hidden_states.shape[0]
+            ):
+                if n_tok == n_req:
+                    sample_hidden_states = hidden_states[:n_req]
+                elif n_req == 1:
+                    sample_hidden_states = hidden_states[n_tok - 1 : n_tok]
+                else:
+                    sample_hidden_states = hidden_states[input_batch.logits_indices]
+            else:
+                sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         # A diffusion prefill has no logit rows even when a bitmask row
@@ -1783,20 +1925,47 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_last_pp_rank:
             assert self.sampler is not None
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
-        post_update(
-            idx_mapping,
-            self.req_states.num_computed_tokens.gpu,
-            self.req_states.last_sampled_tokens,
-            output_bin_counts,
-            sampled_tokens,
-            num_sampled,
-            num_rejected,
-            query_start_loc,
-            self.req_states.all_token_ids.gpu,
-            self.req_states.total_len.gpu,
-            draft_tokens,
-            self.req_states.draft_tokens,
+        _use_fused_post = (
+            self._last_step_pure_1tok_decode
+            and self._io_sm90_ext is not None
+            and draft_tokens is None
+            and query_start_loc is not None
+            and self.speculator is None
+            and self.num_speculative_steps == 0
+            and idx_mapping.dtype == torch.int64
+            and sampled_tokens.dtype in (torch.int32, torch.int64)
+            and self.req_states.last_sampled_tokens.dtype == torch.int64
+            and self.is_last_pp_rank
+            and self.sampler is not None
+            and num_sampled.data_ptr() == self.sampler._static_ones_i32.data_ptr()
+            and num_rejected.data_ptr() == self.sampler._static_zeros_i32.data_ptr()
         )
+        self._last_step_pure_1tok_decode = False
+        if _use_fused_post:
+            self._io_sm90_ext.fused_decode_post_update(
+                idx_mapping,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.last_sampled_tokens,
+                output_bin_counts,
+                sampled_tokens,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.total_len.gpu,
+            )
+        else:
+            post_update(
+                idx_mapping,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.last_sampled_tokens,
+                output_bin_counts,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+                query_start_loc,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.total_len.gpu,
+                draft_tokens,
+                self.req_states.draft_tokens,
+            )
 
         self.model_state.postprocess_state(
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
@@ -1936,6 +2105,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._set_active_loras(*lora_inputs)
         else:
             # No actual tokens to run. A dummy run for DP or memory profiling.
+            self._cached_qsl_decode_reqs = -1
+            self._dirty_seq_lens = self.max_num_reqs
+            self._dirty_slot_tokens = self.max_num_tokens
+            self._fused_pre_meta_done = False
+            self._last_step_pure_1tok_decode = False
             dummy_num_reqs = batch_desc.num_reqs or num_reqs
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
@@ -2136,22 +2310,100 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
-                if ubatch_state is not None:
-                    assert self.ubatch_runner is not None
-                    model_output = self.ubatch_runner.run(
-                        self.model, model_inputs, ubatch_state
+                _armed_l59 = False
+                _num_logits = (
+                    int(input_batch.cu_num_logits_np[-1])
+                    if input_batch.cu_num_logits_np is not None
+                    and len(input_batch.cu_num_logits_np) > 0
+                    else -1
+                )
+                if (
+                    batch_desc.num_active_loras == 0
+                    and self.is_last_pp_rank
+                    and not self.use_aux_hidden_state_outputs
+                    and self.pcp_manager is None
+                    and self.batch_sharder is None
+                    and self.aux_output_connector is None
+                    and self.eplb.state is None
+                    and self.speculator is None
+                    and self.num_speculative_steps == 0
+                    and input_batch.num_draft_tokens == 0
+                    and batch_desc.cg_mode != CUDAGraphMode.FULL
+                    and not envs.VLLM_BATCH_INVARIANT
+                    and input_batch.num_tokens >= 256
+                    and (
+                        _num_logits == 0
+                        or (
+                            1 <= input_batch.num_reqs <= 32
+                            and 1 <= _num_logits <= input_batch.num_reqs
+                            and input_batch.num_tokens > input_batch.num_reqs
+                            and self.model_state.num_new_sampled_tokens_per_step == 1
+                        )
                     )
-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
+                    and (
+                        self.prompt_logprobs_worker is None
+                        or (
+                            not self.prompt_logprobs_worker.in_progress_prompt_logprobs
+                            and not self.prompt_logprobs_worker.token_id_scores
+                            and not bool(
+                                np.any(
+                                    self.prompt_logprobs_worker.uses_prompt_logprobs[
+                                        input_batch.idx_mapping_np
+                                    ]
+                                )
+                            )
+                        )
                     )
-                else:
-                    # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                ):
+                    _req_idx_t = None
+                    _can_arm_l59 = True
+                    if 0 < _num_logits < input_batch.num_reqs:
+                        _cu = input_batch.cu_num_logits_np
+                        if _cu is not None and len(_cu) >= input_batch.num_reqs + 1:
+                            _cnt = np.diff(_cu[: input_batch.num_reqs + 1])
+                            if bool(np.all((_cnt == 0) | (_cnt == 1))) and int(_cnt.sum()) == _num_logits:
+                                _req_idx_t = torch.as_tensor(
+                                    np.flatnonzero(_cnt),
+                                    dtype=torch.int64,
+                                    device=input_batch.logits_indices.device,
+                                )
+                            else:
+                                _can_arm_l59 = False
+                        else:
+                            _can_arm_l59 = False
+                    if _can_arm_l59:
+                        from vllm._gemma4_31b_last_layer_prune import (
+                            set_pending as _set_l59,
+                        )
+                        _set_l59(
+                            input_batch.logits_indices,
+                            input_batch.num_reqs,
+                            input_batch.num_tokens,
+                            _num_logits,
+                            _req_idx_t,
+                        )
+                        _armed_l59 = True
+                try:
+                    if ubatch_state is not None:
+                        assert self.ubatch_runner is not None
+                        model_output = self.ubatch_runner.run(
+                            self.model, model_inputs, ubatch_state
+                        )
+                    elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                        # PIECEWISE after the cudagraph manager exists.
+                        assert self.cudagraph_manager is not None
+                        model_output = self.cudagraph_manager.run_pw_graph(
+                            self.model, model_inputs
+                        )
+                    else:
+                        # Eager (NONE): call the raw model directly.
+                        model_output = self.model(**model_inputs)
+                finally:
+                    if _armed_l59:
+                        from vllm._gemma4_31b_last_layer_prune import set_pending as _set_l59
+                        _set_l59(None)
 
         self.kv_connector.finish_forward()
 

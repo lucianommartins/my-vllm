@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.kv_cache_interface import (
+    KVQuantMode,
     FullAttentionSpec,
     KVCacheSpec,
     SlidingWindowSpec,
@@ -683,11 +684,19 @@ class Attention(nn.Module, AttentionLayerBase):
                 page_size_padded=shared_page,
             )
         else:
+            spec_head_size_v = (
+                0
+                if (
+                    getattr(self.impl, "_keqv_k_only_cache", False)
+                    and quant_mode == KVQuantMode.NONE
+                )
+                else self.head_size_v
+            )
             return FullAttentionSpec(
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
-                head_size_v=self.head_size_v,
+                head_size_v=spec_head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )

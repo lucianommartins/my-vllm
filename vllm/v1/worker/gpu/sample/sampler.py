@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
@@ -83,6 +84,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self._needs_extra_logits_proc = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -92,19 +94,54 @@ class Sampler:
         self.use_xpu_sampler = (
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
         )
+        self._fast_decode_tail = (
+            os.environ.get("VLLM_GEMMA4_FAST_DECODE_TAIL", "1") != "0"
+        )
+        self._static_ones_i32 = torch.ones(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._static_zeros_i32 = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._fast_topk_topp_enabled = (
+            os.environ.get("VLLM_GEMMA4_FAST_TOPK_TOPP", "1") != "0"
+        )
+        try:
+            from vllm._gemma4_31b_io_sm90 import (
+                fast_greedy_argmax_bf16,
+                fast_topk_topp_sample_bf16,
+            )
+
+            self._fast_greedy_argmax_bf16 = fast_greedy_argmax_bf16
+            self._fast_topk_topp_sample_bf16 = (
+                fast_topk_topp_sample_bf16 if self._fast_topk_topp_enabled else None
+            )
+        except ImportError:
+            self._fast_greedy_argmax_bf16 = None
+            self._fast_topk_topp_sample_bf16 = None
+        self._fast_cfg_version: int = 0
+        self._fast_cfg_cache: tuple[
+            int, bytes, tuple[int, int] | None, tuple[object, ...]
+        ] | None = None
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        needs_processing |= self.thinking_budget_state.add_request(
-            req_idx, sampling_params
-        )
+        extra_proc = sampling_params.min_p != 0.0
+        tb_proc = self.thinking_budget_state.add_request(req_idx, sampling_params)
+        needs_processing |= tb_proc
+        extra_proc |= tb_proc
         for processor in self.logits_processors:
-            needs_processing |= processor.add_request(req_idx, sampling_params)
+            lp_proc = processor.add_request(req_idx, sampling_params)
+            needs_processing |= lp_proc
+            extra_proc |= lp_proc
         self.needs_logits_processing[req_idx] = needs_processing
+        self._needs_extra_logits_proc[req_idx] = extra_proc
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
+        self._fast_cfg_version += 1
+        self._fast_cfg_cache = None
 
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
@@ -114,6 +151,8 @@ class Sampler:
         self.logprob_token_ids_state.apply_staged_writes()
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
+        self._fast_cfg_version += 1
+        self._fast_cfg_cache = None
 
     def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
@@ -125,6 +164,102 @@ class Sampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
+    def _classify_fast_batch(
+        self, idx_mapping_np: np.ndarray
+    ) -> tuple[object, ...]:
+        n = idx_mapping_np.shape[0]
+        if n <= 0:
+            return ("slow",)
+        if (
+            self._fast_greedy_argmax_bf16 is not None
+            and not np.any(self.needs_logits_processing[idx_mapping_np])
+            and self.sampling_states.all_greedy(idx_mapping_np)
+        ):
+            return ("greedy",)
+        if (
+            self._fast_topk_topp_sample_bf16 is None
+            or n > 45
+            or np.any(self._needs_extra_logits_proc[idx_mapping_np])
+            or np.any(self.sampling_states.seeds_set[idx_mapping_np])
+        ):
+            return ("slow",)
+        temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+        t0 = float(temp_np[0])
+        if t0 <= 0.0 or (n > 1 and not np.all(temp_np == t0)):
+            return ("slow",)
+        tk_np = self.sampling_states.top_k.np[idx_mapping_np]
+        k0 = int(tk_np[0])
+        if k0 < 1 or k0 > 64 or (n > 1 and not np.all(tk_np == k0)):
+            return ("slow",)
+        tp_np = self.sampling_states.top_p.np[idx_mapping_np]
+        p0 = float(tp_np[0])
+        if p0 <= 0.0 or p0 > 1.0 or (n > 1 and not np.all(tp_np == p0)):
+            return ("slow",)
+        if k0 == 1 and self._fast_greedy_argmax_bf16 is not None:
+            return ("greedy",)
+        return ("topk_topp", k0, p0, t0)
+
+    def _get_cached_batch_cfg(
+        self, idx_mapping_np: np.ndarray
+    ) -> tuple[tuple[int, int] | None, tuple[object, ...]]:
+        if self._fast_decode_tail and idx_mapping_np.dtype == np.int64:
+            key = idx_mapping_np.tobytes()
+            c = self._fast_cfg_cache
+            if c is not None and c[0] == self._fast_cfg_version and c[1] == key:
+                return c[2], c[3]
+            lp_dims = self.get_logprobs_dims(idx_mapping_np)
+            mode = self._classify_fast_batch(idx_mapping_np)
+            self._fast_cfg_cache = (self._fast_cfg_version, key, lp_dims, mode)
+            return lp_dims, mode
+        return self.get_logprobs_dims(idx_mapping_np), self._classify_fast_batch(
+            idx_mapping_np
+        )
+
+    def _try_fast_sample_bf16(
+        self,
+        logits: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        return_logprobs: bool,
+        num_draft_tokens: int,
+        mode: tuple[object, ...] | None = None,
+    ) -> torch.Tensor | None:
+        num_rows = logits.shape[0]
+        if (
+            num_rows <= 0
+            or num_draft_tokens != 0
+            or num_rows != idx_mapping_np.shape[0]
+            or self.return_sampling_mask
+            or logits.dtype != torch.bfloat16
+            or not logits.is_contiguous()
+            or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+        ):
+            return None
+        if mode is None:
+            mode = self._classify_fast_batch(idx_mapping_np)
+        kind = mode[0]
+        if kind == "greedy":
+            return (
+                self._fast_greedy_argmax_bf16(logits)
+                if self._fast_greedy_argmax_bf16 is not None
+                else None
+            )
+        if kind != "topk_topp" or self._fast_topk_topp_sample_bf16 is None:
+            return None
+        k0 = int(mode[1])  # type: ignore[arg-type]
+        p0 = float(mode[2])  # type: ignore[arg-type]
+        t0 = float(mode[3])  # type: ignore[arg-type]
+        vocab_size = logits.shape[1]
+        if (
+            num_rows > 45
+            or vocab_size < 2048
+            or vocab_size > 8388608
+            or k0 > vocab_size
+            or (vocab_size & 7) != 0
+            or (logits.data_ptr() & 15) != 0
+        ):
+            return None
+        return self._fast_topk_topp_sample_bf16(logits, k0, p0, t0)
+
     def __call__(
         self,
         logits: torch.Tensor,
@@ -135,27 +270,37 @@ class Sampler:
         idx_mapping_np = input_batch.idx_mapping_np
         cu_num_logits_np = input_batch.cu_num_logits_np
         expanded_local_pos = input_batch.expanded_local_pos
-        pos = input_batch.positions[input_batch.logits_indices]
-        input_ids = input_batch.input_ids[input_batch.logits_indices]
-        seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
-
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.compute_nans else None
 
-        logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
+        logprobs_dims, fast_mode = self._get_cached_batch_cfg(idx_mapping_np)
+        return_logprobs = logprobs_dims is not None
 
-        sampled, processed_logits = self.sample(
+        sampled = self._try_fast_sample_bf16(
             logits,
-            expanded_idx_mapping,
-            idx_mapping,
             idx_mapping_np,
-            pos,
-            input_ids,
-            expanded_local_pos,
-            seq_lens_upper_bound_np,
-            return_logprobs=logprobs_dims is not None,
+            return_logprobs=return_logprobs,
+            num_draft_tokens=input_batch.num_draft_tokens,
+            mode=fast_mode,
         )
+        if sampled is not None:
+            processed_logits = logits
+        else:
+            pos = input_batch.positions[input_batch.logits_indices]
+            input_ids = input_batch.input_ids[input_batch.logits_indices]
+            seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+            sampled, processed_logits = self.sample(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                return_logprobs=return_logprobs,
+            )
 
         if self.trace_replay_state is not None:
             # Overwrite sampled tokens with the replay trace up-front so that
@@ -184,13 +329,25 @@ class Sampler:
         # 1 sampled token per request, except chunked-prefill requests
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
-        )
+        if (
+            self._fast_decode_tail
+            and not input_batch.has_prefill
+            and input_batch.num_draft_tokens == 0
+            and self.num_speculative_tokens <= 1
+            and logits.shape[0] == input_batch.num_reqs
+            and input_batch.seq_lens.dtype == torch.int32
+            and input_batch.num_reqs <= self._static_ones_i32.shape[0]
+        ):
+            num_sampled = self._static_ones_i32[: input_batch.num_reqs]
+            num_rejected = self._static_zeros_i32[: input_batch.num_reqs]
+        else:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                input_batch.seq_lens.new_ones(input_batch.num_reqs),
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.req_states.prefill_len.gpu,
+            )
 
         sampling_mask_tensors = None
         if self.return_sampling_mask:
@@ -281,6 +438,40 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_rows = logits.shape[0]
+        if (
+            num_rows > 64
+            and num_rows == idx_mapping_np.shape[0]
+            and not (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+            and not self.return_sampling_mask
+            and all(
+                isinstance(p, (LogitBiasState, PenaltiesState, BadWordsState))
+                for p in self.logits_processors
+            )
+            and (
+                not self.thinking_budget_state.enabled
+                or not np.any(
+                    self.thinking_budget_state.use_thinking_budget[idx_mapping_np]
+                )
+            )
+        ):
+            sampled_out = torch.empty((num_rows,), dtype=torch.int64, device=logits.device)
+            for s0 in range(0, num_rows, 64):
+                s1 = min(s0 + 64, num_rows)
+                s_chunk, _ = self.sample(
+                    logits[s0:s1],
+                    expanded_idx_mapping[s0:s1],
+                    idx_mapping[s0:s1],
+                    idx_mapping_np[s0:s1],
+                    pos[s0:s1],
+                    input_ids[s0:s1],
+                    expanded_local_pos[s0:s1],
+                    seq_lens_upper_bound_np,
+                    return_logprobs=False,
+                )
+                sampled_out[s0:s1] = s_chunk
+            return sampled_out, logits
+
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -341,14 +532,25 @@ class Sampler:
             processed_logits = apply_top_k_top_p(
                 processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
             )
-            sampled = gumbel_sample(
-                processed_logits,
-                expanded_idx_mapping,
-                self.sampling_states.temperature.gpu,
-                self.sampling_states.seeds.gpu,
-                pos,
-                apply_temperature=False,
-                is_drafting=False,
-                use_fp64=self.use_fp64_gumbel,
-            )
+            fast_sampled = None
+            if (
+                self._fast_greedy_argmax_bf16 is not None
+                and processed_logits.dtype == torch.bfloat16
+                and processed_logits.is_contiguous()
+                and self.sampling_states.all_greedy(idx_mapping_np)
+            ):
+                fast_sampled = self._fast_greedy_argmax_bf16(processed_logits)
+            if fast_sampled is not None:
+                sampled = fast_sampled
+            else:
+                sampled = gumbel_sample(
+                    processed_logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature.gpu,
+                    self.sampling_states.seeds.gpu,
+                    pos,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=self.use_fp64_gumbel,
+                )
         return sampled, processed_logits
